@@ -1,0 +1,61 @@
+name: Publish Dubplata box images
+
+# Dubplata fork only (branch `dubplata`). Builds just the six images a Dubplata box runs, amd64
+# only, and tags them `:dubplata` plus the commit. Run by pushing a tag like `dubplata-1.30.0-1`:
+# a tag push uses the workflow file in the tagged commit, so this file need not be on `develop`.
+#   ghcr.io/<owner>/subwave-{caddy,broadcast,controller,web,tts-heavy,analyzer}:dubplata
+
+on:
+  push:
+    tags: ['dubplata-*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { image: subwave-caddy, dockerfile: docker/Dockerfile.caddy }
+          - { image: subwave-broadcast, dockerfile: docker/Dockerfile.broadcast }
+          - { image: subwave-controller, dockerfile: docker/Dockerfile.controller }
+          - { image: subwave-web, dockerfile: web/Dockerfile }
+          - { image: subwave-tts-heavy, dockerfile: docker/Dockerfile.tts-heavy }
+          - { image: subwave-analyzer, dockerfile: docker/Dockerfile.analyzer, build_args: "WITH_CLAP=0\nWITH_DEMUCS=0" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: version
+        run: echo "version=$(git describe --tags --always 2>/dev/null || echo '')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=dubplata
+            type=sha,prefix=sha-,format=short
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          build-args: |
+            ${{ matrix.build_args }}
+            SUBWAVE_BUILD_VERSION=${{ steps.version.outputs.version }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
