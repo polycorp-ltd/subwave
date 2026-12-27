@@ -1,6 +1,7 @@
 // Admin-gated Navidrome playlist management. Thin wrappers over the Subsonic
 // playlist API; everything reads live (no memo) so the UI reflects mutations at
-// once — the picker's own 30-min playlist memo catches up on its own.
+// once. Every mutation also drops the show-playlist memo (playlistsChanged), so
+// air follows the edit instead of the 30-min horizon.
 import express from 'express';
 import { requireAdmin } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validate.js';
@@ -12,6 +13,8 @@ import * as genJobs from '../music/playlist-jobs.js';
 import * as recipes from '../music/playlist-recipes.js';
 import type { StoredRecipe } from '../music/playlist-recipes.js';
 import { syncRecipe } from '../music/playlist-sync.js';
+import { clearPlaylistCache } from '../music/show-playlist.js';
+import { refreshAutoPlaylist } from '../broadcast/scheduler.js';
 // Shared schemas, mirrored to the web builder. The middleware replaces req.body
 // with the parsed object, so handlers read already-coerced values.
 import {
@@ -23,6 +26,14 @@ import {
 } from '../schemas/playlist.js';
 
 export const router = express.Router();
+
+// Call after any change to a playlist in Navidrome. The fallback file is rebuilt
+// too (not as `automatic`, which waits while nobody is listening): it is what
+// plays then, and would otherwise keep a removed track.
+function playlistsChanged() {
+  clearPlaylistCache();
+  void refreshAutoPlaylist().catch((err) => queue.log('error', `Fallback refresh after playlist change failed: ${err.message}`));
+}
 
 router.get('/playlists', requireAdmin, async (_req, res) => {
   try {
@@ -90,6 +101,7 @@ router.post('/playlists', requireAdmin, validateBody(playlistSaveSchema), async 
       else recipes.remove(id);
     }
     queue.log('info', `playlist "${name}" ${playlistId ? 'overwritten' : 'created'} (${songIds.length} tracks)${keepInSync ? ' [synced]' : ''}`);
+    playlistsChanged();
     res.json({ playlist: playlist || null, added: songIds.length });
   } catch (err: any) {
     queue.log('error', `playlist ${playlistId ? 'overwrite' : 'create'} failed: ${err.message}`);
@@ -104,6 +116,7 @@ router.post('/playlists/:id/sync', requireAdmin, async (req, res) => {
     const r = await syncRecipe(entry);
     if (r.prunedMissing) { recipes.remove(req.params.id); return res.status(404).json({ error: 'playlist no longer exists in Navidrome' }); }
     queue.log('info', `playlist "${entry.name}" synced (+${r.added})`);
+    playlistsChanged();
     res.json({ added: r.added });
   } catch (err: any) {
     queue.log('error', `playlist sync failed: ${err.message}`);
@@ -159,6 +172,7 @@ router.post('/playlists/:id/tracks', requireAdmin, validateBody(playlistAppendSc
   const { songIds } = req.body as { songIds: string[] };
   try {
     const added = await subsonic.addToPlaylist(String(req.params.id), songIds);
+    playlistsChanged();
     res.json({ added });
   } catch (err: any) {
     queue.log('error', `playlist append failed: ${err.message}`);
@@ -170,6 +184,7 @@ router.patch('/playlists/:id', requireAdmin, validateBody(playlistPatchSchema), 
   const { name, public: isPublic } = req.body as { name?: string; public?: boolean };
   try {
     await subsonic.updatePlaylistMeta(String(req.params.id), { name, public: isPublic });
+    playlistsChanged();
     res.json({ ok: true });
   } catch (err: any) {
     queue.log('error', `playlist update failed: ${err.message}`);
@@ -181,6 +196,7 @@ router.delete('/playlists/:id/tracks', requireAdmin, validateBody(playlistRemove
   const { indexes } = req.body as { indexes: number[] };
   try {
     await subsonic.removeFromPlaylist(String(req.params.id), indexes);
+    playlistsChanged();
     res.json({ removed: indexes.length });
   } catch (err: any) {
     queue.log('error', `playlist track removal failed: ${err.message}`);
@@ -193,6 +209,7 @@ router.delete('/playlists/:id', requireAdmin, async (req, res) => {
     await subsonic.deletePlaylist(req.params.id);
     recipes.remove(req.params.id);
     queue.log('info', `playlist ${req.params.id} deleted`);
+    playlistsChanged();
     res.json({ ok: true });
   } catch (err: any) {
     queue.log('error', `playlist delete failed: ${err.message}`);
