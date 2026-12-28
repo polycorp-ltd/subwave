@@ -10,6 +10,7 @@ import { generateSfx, isConfigured } from '../audio/sfx-gen.js';
 import { transcodeAudio, hasFfmpeg, extOf, isAcceptedAudio, probeDurationSec } from '../audio/audio-import.js';
 import { writeFileAtomic } from '../util/atomic-file.js';
 import { slugify } from '../util/slug.js';
+import { isStale } from './bundled.js';
 
 // Hard ceiling on any effect, generated or uploaded: Liquidsoap mixes these at
 // unity over only a light duck (the programme drops to 0.7), so a long clip
@@ -246,7 +247,10 @@ export async function ensureDefaults() {
   let installed = 0;
   for (const def of DEFAULT_SFX) {
     const existing = meta.items[def.name];
-    if (existing && (await statOrNull(`${DIR}/${existing.file}`))) continue;
+    if (existing && (await statOrNull(`${DIR}/${existing.file}`))) {
+      // Only built-ins: an operator's own effect keeps its audio.
+      if (!existing.builtin || !(await isStale(`${DIR}/${existing.file}`, `${BUNDLE_DIR}/${def.name}.mp3`))) continue;
+    }
     try {
       if (await installDefault(def, meta)) installed++;
     } catch (err) {

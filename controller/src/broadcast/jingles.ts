@@ -15,6 +15,7 @@ import {
   transcodeAudio, hasFfmpeg, extOf, baseName, isAcceptedAudio,
 } from '../audio/audio-import.js';
 import { JINGLE_FILENAME_RE, JINGLE_NAME_MAX, uniqueFilename } from '../personas/bundle-pure.js';
+import { isStale } from './bundled.js';
 
 const DIR = `${STATE_DIR}/jingles`;
 const PLAYLIST = `${STATE_DIR}/jingles.m3u`;
@@ -30,6 +31,7 @@ const DEFAULT_IDENT = {
 
 // Repo-bundled default ident, installed verbatim at boot so every install gets
 // the same stinger whatever its TTS engine. Falls back to a TTS render if absent.
+const PREBAKED_TEXT = 'Station ident chime (no words)';
 const PREBAKED_IDENT = `${SOUNDS_DIR}/station_ident_default.wav`;
 
 async function loadMeta(): Promise<any> {
@@ -202,7 +204,7 @@ export async function remove(filename: string) {
 }
 
 // Called from server.js startup. Idempotent; upgrades an older TTS-rendered
-// builtin to the bundled asset exactly once (keyed on `source: 'builtin'`).
+// builtin, or an older copy of the bundled asset, to the current one.
 export async function ensureDefaultIdent() {
   const filePath = `${DIR}/${DEFAULT_IDENT.filename}`;
   const meta = await loadMeta();
@@ -210,7 +212,8 @@ export async function ensureDefaultIdent() {
   const havePrebaked = existsSync(PREBAKED_IDENT);
 
   // Already the bundled asset, or a render with no asset to upgrade to.
-  if (existsSync(filePath) && existing && (existing.source === 'builtin' || !havePrebaked)) {
+  const current = existing?.source === 'builtin' && !(await isStale(filePath, PREBAKED_IDENT));
+  if (existsSync(filePath) && existing && (current || !havePrebaked)) {
     // Rewrite the playlist anyway: entries are absolute paths under the active
     // station dir, and a multi-station move/copy leaves stale ones behind.
     await rewritePlaylist(Object.keys(meta.items));
@@ -221,7 +224,7 @@ export async function ensureDefaultIdent() {
     await mkdir(DIR, { recursive: true });
     await copyFile(PREBAKED_IDENT, filePath);
     meta.items[DEFAULT_IDENT.filename] = {
-      text: DEFAULT_IDENT.text,
+      text: PREBAKED_TEXT,
       createdAt: existing?.createdAt || new Date().toISOString(),
       builtin: true,
       source: 'builtin',

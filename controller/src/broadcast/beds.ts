@@ -10,6 +10,7 @@ import { generateBed, BED_GEN_MAX_SEC } from '../audio/bed-gen.js';
 import { escAnnotate } from '../music/subsonic.js';
 import { writeFileAtomic } from '../util/atomic-file.js';
 import { slugify } from '../util/slug.js';
+import { isStale } from './bundled.js';
 
 // Upload-time floor: a bed is only ever cut shorter (liq_cue_out), never looped,
 // so it must outlast the script it carries. Shared with the admin form via the
@@ -224,7 +225,7 @@ export async function ensureDefaults() {
     const existing = meta.items[def.name];
     if (existing && (await statOrNull(`${DIR}/${existing.file}`))) {
       if (!existing.builtin) { existing.builtin = true; changed++; }
-      continue;
+      if (existing.source !== 'bundled' || !(await isStale(`${DIR}/${existing.file}`, def.bundled))) continue;
     }
     if (!(await statOrNull(def.bundled))) continue;
 
