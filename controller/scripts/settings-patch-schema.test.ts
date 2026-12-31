@@ -414,7 +414,7 @@ test('ui.skin is DROPPED when invalid, and stringifies non-strings', () => {
 
 test('the never-throwing blocks still never throw', () => {
   // ui, transitions and webhooksPolicy have no refusal path at all today.
-  for (const v of [{ pairDrain: 'x' }, { stemBlends: 0 }, 'nonsense', null, []]) {
+  for (const v of [{ pairDrain: 'x' }, { equalPowerCrossfade: 0 }, 'nonsense', null, []]) {
     assert.equal(transitionsPatchSchema.safeParse(v).success, true);
   }
   for (const v of [{ trackPlayListenerGated: 'x' }, 'nonsense', null]) {
@@ -558,17 +558,17 @@ test('update() still tolerates a key it has never heard of', async () => {
 test('the converted keys are exactly the ones with schemas', () => {
   // The remaining keys and why each resists a stateless schema are in docs/internals/schemas.md.
   assert.deepEqual(Object.keys(SETTINGS_PATCH_SCHEMAS).sort(), [
-    'activeDjPromptId', 'archive', 'audio', 'backups', 'beds', 'crossfadeDuration',
+    'activeDjPromptId', 'alexa', 'archive', 'audio', 'autoReturn', 'backups', 'beds', 'crossfadeDuration',
     'djBehaviour', 'djHouseRules', 'djPrompt', 'djPrompts', 'djSpeakClock',
     'djTalkOnlyBetweenTracks', 'ducking', 'fadeAtShowEnd', 'festivals',
     'handover', 'jinglePlacement', 'jingleRatio', 'jingleRotate', 'likes',
-    'locale', 'loudness', 'lyrics', 'maxTrackLengthMode', 'maxTrackSeconds', 'moodSchedule', 'moods',
+    'locale', 'loudness', 'lyrics', 'maxTrackLengthMode', 'maxTrackSeconds', 'mic', 'moodSchedule', 'moods',
     'musicSource',
     'pauseTalkMinSeconds', 'personas',
     'picker',
     'privacy', 'requests', 'schedule', 'scheduleOverride', 'scrobble', 'search',
-    'sfx', 'shows', 'silenceTrim', 'station', 'stationDescription', 'stream',
-    'theme', 'timezone', 'transitions', 'tts', 'ui', 'weather', 'weatherMoods',
+    'sfx', 'shows', 'silenceTrim', 'station', 'stationDescription', 'steer', 'stream',
+    'tagger', 'theme', 'timezone', 'transitions', 'tts', 'ui', 'weather', 'weatherMoods',
     'webhooks', 'webhooksPolicy',
   ]);
 });

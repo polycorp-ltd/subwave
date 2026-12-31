@@ -11,19 +11,29 @@ import {
   SILENCE_TRIM_MIN_GAP_MS_BOUNDS,
   BACKUP_KEEP_BOUNDS,
   BACKUP_KEEP_DEFAULT,
+  ORIGINAL_YEAR_RETRY_DAYS_DEFAULT,
+  TAGGER_AUTO_DEFAULTS,
+  type TaggerAutoSettings,
   BEDS_THRESHOLD_SEC_BOUNDS,
+  ALEXA_INTENT_POLICY_DEFAULT_ALLOWED,
   SHORTLIST_PASSES_DEFAULT,
   CROSSFADE_DURATION_BOUNDS,
   DUCK_DEPTH_BOUNDS,
   HANDOVER_OFFSET_BOUNDS,
+  AUTO_RETURN_MINUTES_BOUNDS,
+  AUTO_RETURN_MINUTES_DEFAULT,
+  MIC_MAX_SECONDS_BOUNDS,
+  MIC_MAX_SECONDS_DEFAULT,
   JINGLE_RATIO_BOUNDS,
   LOUDNESS_MAX_BOOST_DB_BOUNDS,
   LOUDNESS_TARGET_LUFS_BOUNDS,
+  FADE_AUDIBLE_END_DB_BOUNDS,
   normalizeGeminiSafety,
   type JingleRotateOwner,
   type JinglePlacement,
 } from '../schemas/settings.js';
 import { SHOW_MAX_TRACK_SECONDS, SHOW_MIN_TRACK_LENGTH_MAX } from '../schemas/show.js';
+import type { ReasoningEffort } from '../schemas/reasoning.js';
 import { DEFAULT_THEME_ID } from '../themes.js';
 import {
   AAC_BITRATES,
@@ -81,6 +91,14 @@ export const DEFAULTS = {
   // so an upgrade that changes nothing must produce byte-identical behaviour —
   // no zips written, no zips pruned. `keep` is inert until a cadence is picked.
   backups: { cadence: 'off' as const, keep: BACKUP_KEEP_DEFAULT },
+  // Scheduled tagging (#2282). OFF by default: an upgrade that changes nothing
+  // never starts a tagger run on its own. When on, one run a station day at
+  // `time` (station clock), with the Run tab's steps and `limit` (0 = all
+  // untagged). Policy: music/tag-schedule-policy.ts.
+  tagger: {
+    // Copies: the frozen shared constant must never be the live settings object.
+    auto: { ...TAGGER_AUTO_DEFAULTS, steps: { ...TAGGER_AUTO_DEFAULTS.steps } } as TaggerAutoSettings,
+  },
   stream: {
     // Secondary Ogg-Opus mount (/stream.opus). Off by default — only Blink
     // selects it (web/hooks/usePlayer.ts), and it costs a continuous encoder
@@ -101,10 +119,6 @@ export const DEFAULTS = {
     // stream.bufferSeconds, and players subtract that to line titles up with the
     // audio in someone's ears (#1114).
     bufferSeconds: 22,
-    // Legacy ICY (out-of-band) title compatibility for the Opus mount. FLAC
-    // always uses native chained Ogg tags; MP3/AAC behavior is unaffected. Keep
-    // this key and its default for stored-settings and Opus compatibility.
-    oggIcyMetadata: true,
     // Idle pause (broadcast/stream-idle.ts): after idleAfterMinutes with zero
     // listeners the mounts keep serving silence but the music chain stops being
     // pulled — no decode, no Navidrome downloads — resuming mid-track on connect.
@@ -200,6 +214,21 @@ export const DEFAULTS = {
   // handing over every one at once is opt-in. GET /dj is deliberately unaffected:
   // it has always published the ON-AIR soul, one at a time.
   privacy: { privatePlayer: false, listenerAuth: false, password: '', publishPersonaSouls: false },
+  // Optional direct Alexa Custom Skill integration. Disabled until the operator
+  // supplies the one Skill ID created in the Alexa Developer Console. When
+  // listener auth is on, Alexa receives a short-lived signed URL whose lifetime
+  // is controlled by tokenTtlHours.
+  alexa: {
+    enabled: false,
+    skillId: '',
+    streamMount: '/stream.mp3',
+    tokenTtlHours: 24,
+    intentPolicy: {
+      version: 1,
+      mode: 'allowlist' as const,
+      allowed: [...ALEXA_INTENT_POLICY_DEFAULT_ALLOWED],
+    },
+  },
   // Listener-request gates, all applied live. They bound the rate from several
   // angles at once: queue depth, requests/hour station-wide, per-track repeat
   // cooldown (0 = off), minimum gap between any two, and a single IP's share.
@@ -257,6 +286,13 @@ export const DEFAULTS = {
     // it off in DJ Behaviour → Show changes.
     previewNextShow: true,
     sameHostAcknowledgement: false,
+    // Keep the music ducked for the whole multi-voice exchange instead of
+    // letting it lift between speakers. On, the lines are handed to the mixer
+    // as one batch so its voice queue never drains; off is the established
+    // per-line delivery, where the duck releases and returns between speakers.
+    // Off by default: an upgrade must sound byte-identical, and the release
+    // between lines is what every station has always heard.
+    holdDuckBetweenSpeakers: false,
     extendedSleeveNotes: false,
     releaseYearMentions: 'regular',
     // Compact anti-repeat material carried into every DJ script prompt. These
@@ -281,6 +317,14 @@ export const DEFAULTS = {
   // owns the complete sign-off/greeting pair, while between-tracks placement
   // holds that pair for the first eligible seam at the boundary.
   handover: { offsetMinutes: 5 },
+  // Auto-return (S19): minutes a station in Manual may sit with no DJ track
+  // queued before it goes back to Auto (broadcast/auto-return-policy.ts). Only
+  // a mode outside Auto runs the clock, so a station that never leaves Auto
+  // behaves exactly as before whatever this holds.
+  autoReturn: { minutes: AUTO_RETURN_MINUTES_DEFAULT },
+  // Live mic (S20, routes/mic.ts): off until the operator turns it on,
+  // which builds the mixer's harbor input at its next restart.
+  mic: { enabled: false, maxSeconds: MIC_MAX_SECONDS_DEFAULT },
   // One persona is active at a time; a scheduled show can override who is on air.
   personas: SEED_PERSONAS,
   activePersonaId: SEED_PERSONAS[0].id,
@@ -290,6 +334,9 @@ export const DEFAULTS = {
   // Timed takeover (#930): an epoch-ms window that outranks the weekly grid in
   // resolveActiveShow while live. Persisted in schedule.json.
   scheduleOverride: null,
+  // Operator steer: a bounded lean on the music and the talk that leaves the
+  // schedule alone (schemas/steer.ts). Read through persona.ts:activeSteer().
+  steer: null,
   tts: {
     // Station-wide voice switch. false = music only: no links, idents, hourly
     // checks, segments, banter, mic-passes, programme beats or request intros —
@@ -298,8 +345,11 @@ export const DEFAULTS = {
     // jingleRatio: 0). Manual /dj/segment triggers stay exempt. Policy lives in
     // exactly one place: broadcast/voice-policy.ts.
     enabled: true,
-    // Opt-in so existing stations keep their calibrated voice mix on upgrade.
-    voiceLevelling: false,
+    // On for a station that has never saved. One that has saved keeps the value
+    // it stored, and reads off where its save predates the key, so a
+    // hand-calibrated voice mix is kept on upgrade (settings/defaults-upgrade.ts
+    // voiceLevellingUnset; not in the upgrade's switch-on list).
+    voiceLevelling: true,
     defaultEngine: 'piper',
     // Operator-chosen rescue voice — the TTS analogue of settings.llm.fallback.
     // Speaks when a persona's engine is known-unavailable up front or throws
@@ -319,7 +369,9 @@ export const DEFAULTS = {
     chatterbox: { referenceVoice: '' },
     // Built-in voice id used when the engine resolves to pocket-tts with no
     // persona-level voice.
-    pocketTts: { voice: 'alba' },
+    // `lang: ''` = no override: the speaking persona's language picks the model,
+    // English when it has none. A value forces one model for every line.
+    pocketTts: { voice: 'alba', lang: '' },
     // Station-level Gemini choice, used when a persona leaves its own voice (or
     // follows the station default). `model: ''` means "walk the engine's own
     // fallback chain", which is what an install that never picked one wants —
@@ -378,6 +430,13 @@ export const DEFAULTS = {
       // invents. Stored as text and coerced to JSON types at send time. Rules
       // live in settings/compat-params.ts.
       compatParams: [] as { key: string; value: string }[],
+      // openai-compatible only: add the speaking persona's language as an ISO
+      // 639-1 `language` body field (deliveryHint in cloud-speech.ts), for
+      // multilingual servers such as Chatterbox that otherwise read every
+      // language with their own default accent. Off by default, so an untouched
+      // station's requests stay byte-identical; an operator `language` row in
+      // compatParams wins over it.
+      compatSendLanguage: false,
     },
     // Self-hosted TTS endpoint over HTTP (POST /speak → audio body, gated on a
     // /health probe) — the TTS equivalent of the LLM's custom base URL.
@@ -419,6 +478,13 @@ export const DEFAULTS = {
     // bearer token alone (OpenCode Zen Go's `x-opencode-session` is the case
     // this was filed for). Ignored by every other provider.
     headers: {} as Record<string, string>,
+    // Extra request-body fields for an openai-compatible / locca leg (#2296),
+    // `{ key, value }` rows like tts.cloud.compatParams. `bodyParams` go on
+    // every call; `toolCallBodyParams` are laid over them on forced-tool and
+    // structured calls only, where a `null` value removes a key. Empty by
+    // default, so an untouched station sends exactly what it did before.
+    bodyParams: [] as { key: string; value: string }[],
+    toolCallBodyParams: [] as { key: string; value: string }[],
     // How an openai-compatible connection is driven: 'local' for a self-hosted
     // server (llama.cpp, LM Studio, vLLM, Ollama /v1), 'hosted' for a cloud API
     // or proxy, 'auto' to detect it (llm/internal/provider/compat-detect.ts).
@@ -429,6 +495,14 @@ export const DEFAULTS = {
     // short scripts and structured picks that don't benefit from it, and an
     // uncapped <think> block on a small model balloons every call.
     reasoning: false,
+    // The level "On" asks for, where the leg can express one
+    // (schemas/reasoning.ts). 'default' is the provider's own "on", exactly as
+    // before the field existed (#2296).
+    reasoningEffort: 'default' as ReasoningEffort,
+    // Per-call models (schemas/llm-call-models.ts), read only while
+    // callRouting is on; off, every call runs on the leg's model.
+    callRouting: false,
+    callModels: {} as Record<string, string>,
     // How the structured-output paths force a tool call. 'required' is the
     // reliable path for local models that ignore JSON mode. Switch to 'auto' ONLY
     // if your server crashes on tool_choice:"required" — recent vLLM implements it
@@ -454,7 +528,9 @@ export const DEFAULTS = {
     // truncates the front of a ~8k+ picker prompt — dropping the system
     // instructions and tool defs — so the model never calls `done` (#291). 16384
     // holds a full turn on a 7–9B model / 12GB GPU; reasoning models need more.
-    // 0 → don't send num_ctx. Ignored for `:cloud` models and other providers.
+    // 0 → don't send num_ctx. Ignored for Ollama cloud legs (a `:cloud` or
+    // `-cloud` tag, or ollama.com as the server: capabilities.ts
+    // isOllamaCloudLeg) and for other providers.
     numCtx: 16384,
     // Repetition penalty for local openai-compatible / locca servers. llama.cpp
     // defaults to 1.0 = OFF, which lets the tool-loop picker repeat a token block
@@ -507,16 +583,18 @@ export const DEFAULTS = {
     // no extra reads or calls; unknown tags and unavailable alternatives never
     // cost a slot.
     genreVarietyWindow: 0,
-    // Gives the listener-request agent (never the per-track picker) an
-    // `identifyRequestedTrack` tool that resolves a DESCRIBED track via web search
-    // and matches it locally. Off by default: needs a search provider and costs a
-    // web round-trip plus a small extraction call per use. No-op unless
-    // searchReady().
+    // Gives the listener-request agent (never the per-track picker) the
+    // `identifyRequestedTrack` tool, which resolves described tracks and pasted
+    // lyrics via web search, then verifies the result against this library.
+    // Opt-in for existing installations: it needs a search provider and costs
+    // a web round-trip plus a small extraction call per described request.
     requestWebResolve: false,
     // Hard wall-clock ceiling on a single DJ-agent generation, enforced by
     // withDeadline. Main, recovery and terminal runs share one budget per
     // provider leg; tool work is included. Reasoning-heavy cloud models
-    // routinely need 20-40s.
+    // routinely need 20-40s. With a backup leg, a primary silent for half of
+    // it, or one that runs out of it, hands the call to the backup, which gets
+    // a fresh budget (core/failover-policy.ts).
     agentTimeoutMs: 45000,
     // Per provider generation, independent of the whole agent/tool cascade.
     requestTimeoutMs: 300000,
@@ -565,8 +643,14 @@ export const DEFAULTS = {
       // Per-leg like providerBaseUrls: the backup may be a different gateway
       // with its own routing header.
       headers: {} as Record<string, string>,
+      // Per-leg too: the backup's server has its own dialect (#2296).
+      bodyParams: [] as { key: string; value: string }[],
+      toolCallBodyParams: [] as { key: string; value: string }[],
       compatibleMode: 'auto' as 'local' | 'hosted' | 'auto',
       reasoning: false,
+      reasoningEffort: 'default' as ReasoningEffort,
+      callRouting: false,
+      callModels: {} as Record<string, string>,
       toolChoice: 'required',
       numCtx: 16384,
       repeatPenalty: 1.15,
@@ -602,7 +686,7 @@ export const DEFAULTS = {
     // Confidence is topSim x coverage — a product of two sub-1 terms (see
     // tag-propagator.ts) — so the original 0.6 gates rejected even strong matches
     // and dumped the library into expensive active-learning. These only affect new
-    // installs: loadWithDefaults prefers a stored value, so operators are never
+    // installs: load() prefers a stored value, so operators are never
     // silently overridden.
     knnNeighbours: 10,
     moodVoteThreshold: 0.4,
@@ -614,6 +698,18 @@ export const DEFAULTS = {
     // signal for instrumentals and thin-metadata tracks, and CLAP neighbours don't
     // cluster by album. 0 = text-only; 1 = trust audio as much as text.
     audioFusionWeight: 0.5,
+    // Energy from the audio the analyzer heard (music/propagated-energy.ts),
+    // beyond the always-on correction of a propagated guess. fillEmpty is on
+    // (an upgrade turns it on once, settings/defaults-upgrade.ts); overruleLlm
+    // is opt-in.
+    // fillEmpty: a tagged track the LLM gave moods and no energy gets one from
+    //   its audio (the middle band is medium), so strict shows stop dropping it.
+    // overruleLlm: an LLM energy is replaced where the audio is strongly
+    //   decisive (ENERGY_OVERRULE_Z) and says otherwise. Never an operator's.
+    audioEnergy: {
+      fillEmpty: true,
+      overruleLlm: false,
+    },
     batchSize: 25,
     enrichment: {
       // Last.fm crowd tags. Tri-state: true = always fetch, false = never, null =
@@ -630,18 +726,28 @@ export const DEFAULTS = {
       // it costs one call per track plus a re-embed of whatever changes, about 50
       // minutes on a 10k library. Needs an api_key and lastfmTags not forced off.
       lastfmTrackTags: false,
+      // Discogs genres and styles, asked once per album (music/discogs-tags.ts)
+      // and read beside the Last.fm tags (crowd-tags-policy.ts). Off by default:
+      // it needs a Discogs token, and a library pass costs one or two requests
+      // per album at Discogs' 60 a minute. No vector is rebuilt: the embed
+      // text leaves Discogs tags out (embeddings.formatTrackText).
+      discogsTags: false,
       lyrics: true,       // fetch + include lyric excerpt in embed text
       // Resolve original release years for compilation tracks via MusicBrainz
       // (#842) — a compilation's `year` tag is the compilation's release date, so
       // era-bounded shows both mis-include and miss its tracks until each song's
       // true year is known. Keyless API (throttled to 1 req/s), so default-on.
       originalYear: true,
+      // Days before a not-found year is asked again (#2681): MusicBrainz and
+      // Discogs gain releases daily. 0 = never on its own.
+      originalYearRetryDays: ORIGINAL_YEAR_RETRY_DAYS_DEFAULT,
     },
   },
   // Web-search backend for the segment director's web-search capability.
   // `duckduckgo` needs no key; `tavily` and `brave` read SEARCH_API_KEY (or the
   // override here); `keenable` needs no key but uses a `keen_` one if set;
-  // `firecrawl` reads SEARCH_API_KEY like Tavily and Brave.
+  // `parallel` needs no key and never sends one;
+  // `firecrawl`, `outcrawl` and `specstream` read SEARCH_API_KEY like Tavily and Brave.
   search: {
     provider: 'duckduckgo',
     apiKey: '',
@@ -664,13 +770,17 @@ export const DEFAULTS = {
     // vocal-absence intro detector. Needs the demucs stack; expensive, so opt-in.
     // ANALYZE_VOCAL_ACTIVITY=1 also enables it.
     vocalActivity: false,
-    // Keep the Demucs stems the analysis pass already computes (head + tail
-    // windows) as FLAC under state/stems/<id>/, so a transition render is a fast
-    // mix instead of a fresh separation. Needs the demucs stack like
-    // vocalActivity; ~13-25 MB per track (#1257), swept to stemCacheGb by the
-    // music/stem-priority.ts ranking (lowest value out first, mtime to break
-    // ties) — the same order the backfill scans in.
-    stemCache: false,
+    // The whole-file analysis lane (music/whole-file-switch.ts): loudness v2
+    // with its curve (the waveform bars) and edges, on every analysis run. On
+    // by default (#2585); ANALYZE_WHOLE_FILE, when set, wins either way.
+    wholeFile: true,
+    pickTimeHybrid: false,
+    beatGridBackgroundPaused: false,
+    beatGridPickTimeDevice: 'cpu' as 'cpu' | 'gpu',
+    wholeTrackBeatGrids: false,
+    // Space for stems on disk: the windows Stem mixes keep for reuse, and the
+    // per-track folders an older version saved, swept to this by the
+    // music/stem-priority.ts ranking (lowest value out first, mtime to break ties).
     stemCacheGb: 15,
     // Daily orphan stem-dir purge (quarantine, then delete after a week).
     // Off by default — deleting operator files is opt-in (#1570 discipline).
@@ -685,25 +795,44 @@ export const DEFAULTS = {
   },
   // Transition scheduling + stem-blend rendering (docs/stem-transitions-research.md).
   transitions: {
+    // The one stem switch. The station picks the mix for each pair
+    // (settings/stem-mixes.ts).
+    stemMixes: false,
+    // The mix tried first for a pair that suits both, 'blend' or 'beats'
+    // (broadcast/stem-beats-prep-policy.ts stemBeatsGoFirst).
+    stemMixFirst: 'blend' as 'blend' | 'beats',
+    // The admin's note to a station the upgrade moved off Legacy blends, until
+    // it is dismissed.
+    stemMixesNotice: false,
+    cacheNewStyleStems: false,
     // Hold each queued pick unsent until its successor is known (or the on-air
     // track nears its end), so its exit stamps — adaptive crossfade length, and
     // stem-blend clips — can be sized for the actual pair (#749). Kill-switch: off
     // reverts to the eager drain.
-    pairDrain: true,
-    // Needs pairDrain plus the heavy analyzer with a warmed stem cache.
-    stemBlends: false,
-    // Separate a picked track's missing stem windows while it is held behind
-    // the on-air one (broadcast/pick-stems.ts, #2197), so the cache fills with
-    // what the station plays instead of waiting for the bulk backfill. Off
-    // until its load on the mixer has been measured: it runs Demucs during
-    // the broadcast, on the same worker as the blend render.
-    pickTimeStems: false,
+    pairDrain: true, // retained for older settings clients
     // Fade curve for PLAIN song-to-song crossfades: false = linear (two
     // different songs dip ~3 dB mid-fade), true = equal-power (cos out, sin^1.5
     // in, level held within 0.7 dB). Effects, stem-blend clip seams, jingles
     // and beds keep their own curves. Read once by the mixer at startup, so a
-    // change needs a restart.
-    equalPowerCrossfade: false,
+    // change needs a restart. On by default; an upgrade turns it on once
+    // (settings/defaults-upgrade.ts) and the mixer hears it at its next start.
+    equalPowerCrossfade: true,
+    // Cut a FADE ending where it stops being audible instead of at the silence
+    // trim's absolute floor (-50 dBFS), which on a fade lands seconds after the
+    // music did: the tail's loudness curve (tail v3) is read for the last point
+    // within fadeAudibleEndDb of the track's own loudness (music/silence-trim.ts).
+    // Off = the floor's cut. A controller-side cue point, so no mixer restart:
+    // it applies from the next queued track; tracks without a curve keep the
+    // floor's cut. Opt-in, and not in the recommended-defaults upgrade
+    // (settings/defaults-upgrade.ts): it can cut a quiet coda, which is music.
+    fadeAudibleEnd: false,
+    fadeAudibleEndDb: 20,
+    // Read the tail's level readings (fade or cold, wind-down start, tail
+    // loudness, the audible-end curve) off the whole-file loudness curve
+    // instead of the librosa tail facet (music/tail-levels.ts). Off = the
+    // facet's readings. Controller-side, so no mixer restart. On by default
+    // (settings/defaults-upgrade.ts); a track without a curve keeps the facet's.
+    tailFromCurve: true,
     // Per-effect kill switches (#1565). All on: the kit is what DJ mode IS, and
     // before this block the only way to drop one gesture was to turn djMode off
     // and lose all six. Resolved through settings/transition-effects.ts, which
@@ -753,11 +882,12 @@ export const DEFAULTS = {
   // Dead-air trim — cut near-silent runs off the head/tail of a track so a bad
   // rip's leading blank or a long mastering gap doesn't air as silence
   // (music/silence-trim.ts stamps liq_cue_in / liq_cue_out; Liquidsoap cuts
-  // at request resolution). OFF by default: it acts on a MEASUREMENT, and
-  // an upgrade must sound byte-identical until the operator asks for this.
-  // Controller-side only — no mixer restart.
+  // at request resolution). On by default, an announced upgrade change that
+  // turns it on once for running stations too (settings/defaults-upgrade.ts):
+  // the whole-file lane measures every track's edges by default (#2585), so
+  // the measurement it acts on is there. Controller-side only — no mixer restart.
   silenceTrim: {
-    enabled: false,
+    enabled: true,
     // Gaps shorter than this are left alone. A track legitimately opens a beat
     // after zero, and a segued album's inter-track space is deliberate; only a
     // gap the listener would call dead air is worth a cue point.
@@ -865,6 +995,8 @@ export const BOUNDS = {
   duckingVoice: { ...DUCK_DEPTH_BOUNDS, type: 'float' },
   duckingIntro: { ...DUCK_DEPTH_BOUNDS, type: 'float' },
   handoverOffsetMinutes: { ...HANDOVER_OFFSET_BOUNDS, type: 'int' },
+  autoReturnMinutes: { ...AUTO_RETURN_MINUTES_BOUNDS, type: 'int' },
+  micMaxSeconds: { ...MIC_MAX_SECONDS_BOUNDS, type: 'int' },
   bedsThresholdSec: { ...BEDS_THRESHOLD_SEC_BOUNDS, type: 'float' },
   bedsCrossSec: { ...BEDS_CROSS_SEC_BOUNDS, type: 'float' },
   bedsTailSec: { ...BEDS_TAIL_SEC_BOUNDS, type: 'float' },
@@ -875,6 +1007,7 @@ export const BOUNDS = {
   // reason. Far lower than the cap's — see SHOW_MIN_TRACK_LENGTH_MAX.
   minTrackLengthSeconds: { min: 0, max: SHOW_MIN_TRACK_LENGTH_MAX, type: 'int' },
   silenceTrimMinGapMs: { ...SILENCE_TRIM_MIN_GAP_MS_BOUNDS, type: 'int' },
+  fadeAudibleEndDb: { ...FADE_AUDIBLE_END_DB_BOUNDS, type: 'float' },
   backupsKeep: { ...BACKUP_KEEP_BOUNDS, type: 'int' },
   loudnessTargetLufs: { ...LOUDNESS_TARGET_LUFS_BOUNDS, type: 'float' },
   loudnessMaxBoostDb: { ...LOUDNESS_MAX_BOOST_DB_BOUNDS, type: 'float' },

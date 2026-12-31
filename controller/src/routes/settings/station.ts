@@ -5,7 +5,7 @@
 import express from 'express';
 import { queue } from '../../broadcast/queue.js';
 import { restartLiquidsoap, startStream, stopStream } from '../../broadcast/liquidsoap-control.js';
-import { noteMountsRestarted } from '../../broadcast/stream-idle.js';
+import { isIdle, noteMountsRestarted } from '../../broadcast/stream-idle.js';
 import { requireAdmin } from '../../middleware/auth.js';
 import {
   clearUserThemeCache,
@@ -15,6 +15,7 @@ import {
   deleteUserTheme,
 } from '../../themes.js';
 import { fetchWithTimeout } from '../../util/fetch-timeout.js';
+import { stationModeView, switchHeldMessage } from '../../broadcast/station-mode.js';
 
 // Mounted onto the parent settings router in ../settings.ts.
 export const router = express.Router();
@@ -35,10 +36,12 @@ router.post('/restart-mixer', requireAdmin, async (req, res) => {
   }
 });
 
-// Stops the Icecast output only; the mixer process keeps running.
+// Takes the mounts away and freezes the programme; the mixer process keeps
+// running, and stream-start resumes the same track.
 router.post('/stream-stop', requireAdmin, async (req, res) => {
   try {
     await stopStream();
+    queue.noteStreamStopped();
     queue.log('scheduler', 'stream stopped — off air');
     res.json({ ok: true });
   } catch (err) {
@@ -49,6 +52,7 @@ router.post('/stream-stop', requireAdmin, async (req, res) => {
 router.post('/stream-start', requireAdmin, async (req, res) => {
   try {
     await startStream();
+    queue.noteStreamStarted({ idle: isIdle() });
     queue.log('scheduler', 'stream started — on air');
     res.json({ ok: true });
   } catch (err) {
@@ -58,10 +62,21 @@ router.post('/stream-start', requireAdmin, async (req, res) => {
   }
 });
 
+// The auto-pick switch is a switch WITHIN Auto (broadcast/station-mode.ts).
+// Outside Auto it is reported off, and a write is refused with the stored
+// switch untouched: a client that toggles on what it reads (`on: !autoPick`)
+// could otherwise only ever turn it on, and the switch would come back from
+// Manual other than the operator left it. A POST with no `on` is still a read.
 router.post('/auto-pick', requireAdmin, express.json(), (req, res) => {
-  if (typeof req.body?.on === 'boolean') queue.setAutoPick(req.body.on);
+  const mode = stationModeView();
+  if (typeof req.body?.on === 'boolean') {
+    if (mode.runsAs !== 'auto') {
+      return res.status(409).json({ error: switchHeldMessage('auto-pick', mode), autoPick: false, mode });
+    }
+    queue.setAutoPick(req.body.on);
+  }
   queue.log('scheduler', `auto-pick ${queue.autoPick ? 'enabled' : 'disabled'}`);
-  res.json({ autoPick: queue.autoPick });
+  res.json({ autoPick: queue.effectiveAutoPick(), mode });
 });
 
 // Re-scans ${STATE_DIR}/themes/ so a hand-dropped JSON is picked up without a
@@ -115,6 +130,7 @@ router.post('/settings/search/test-searxng', requireAdmin, async (req, res) => {
     const r = await fetchWithTimeout(url, {
       headers: { 'User-Agent': 'SUB-WAVE radio controller (probe)' },
       timeoutMs: 8000,
+      bodyDeadline: true,
     });
 
     if (!r.ok) return res.json({ ok: false, error: `HTTP ${r.status}` });

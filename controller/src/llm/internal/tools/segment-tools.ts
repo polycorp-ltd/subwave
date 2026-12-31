@@ -13,25 +13,27 @@ import { z } from 'zod';
 import { buildStationServices } from './station-services.js';
 import { spokenContext } from '../../../settings.js';
 import { repairLegacySkillData } from '../../../skills/abstain-policy.js';
+import { servicesForSkill } from '../../../skills/song-lookup.js';
+import { fullDateText, skillWantsFullDate, stationYear, withPublishedAgo, withYearsAgo } from '../../../broadcast/date-policy.js';
 
 // `onResult(kind, data)` reports what each tool handed back, including the
-// `{ error }` degradation. The forced segment path needs it because the AGENT
-// calls the tool, not the caller: without it, "did this skill actually get
-// anything to write from" could only be asserted in the prompt, and a model
-// that speaks anyway would face no check (issue #1412). Optional — the
-// autonomous director reads the same results in its own window and passes none.
+// `{ error }` degradation. Every agent path needs it because the AGENT calls
+// the tool, not the caller: without it, "did this skill actually get anything
+// to write from" could only be asserted in the prompt, and a model that speaks
+// anyway would face no check (#1412, #2757; skills/abstain-policy.ts
+// groundingWatch).
 export function buildSegmentTools(
   ctx: any,
   state: any,
   caps: any[],
   { onResult }: { onResult?: (kind: string, data: any) => void } = {},
 ) {
-  const services = buildStationServices();
   const toolCtx = spokenContext(ctx);
   const tools: any = {};
 
   for (const cap of caps as any[]) {
     if (typeof cap.toolFn !== 'function' || !cap.toolName) continue;
+    const services = servicesForSkill(cap.kind, buildStationServices());
     // A skill's optional `inputs` export ({ name: description }) becomes
     // agent-steerable string parameters — nullable (required-but-null, the
     // same convention as the segment schema's sfx field, which small models
@@ -58,6 +60,7 @@ export function buildSegmentTools(
         // grounding check exists for. A throwing observer must not turn a
         // usable tool result into a tool error.
         data = repairLegacySkillData(cap, data, input || {});
+        data = withSkillDate(cap, ctx, data);
         try { onResult?.(cap.kind, data); } catch { /* observation is never fatal */ }
         return data;
       },
@@ -65,6 +68,30 @@ export function buildSegmentTools(
   }
 
   return tools;
+}
+
+// The date for a skill whose subject it is (broadcast/date-policy.ts). The
+// director's situation names only the weekday, since it offers every eligible
+// skill at once and anything it writes would otherwise be handed the date; so
+// the date rides on the date-subject skill's own result, and reaches the
+// model only when that skill's tool is called. `today` names the year, and
+// each dated item gains `yearsAgo` (withYearsAgo): an "on this day" item from
+// 2025 read against a model's own training year was a fact "from the future"
+// to it, and the segment stood down (#2503). Both tool paths apply it (the
+// agent's tool call above, fetchSegmentData below). A result that is not a
+// plain object, or an error, is left as it is; a `today` the tool wrote
+// itself is kept.
+//
+// Every other skill gets no `today` and no year, but its dated items (a feed's
+// `published` day) gain a relative `publishedAgo` from the station's day
+// (withPublishedAgo, #2513), so a news item from yesterday never reads as
+// "from the future" against a guessed year either.
+export function withSkillDate(cap: any, ctx: any, data: any): any {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.error) return data;
+  const dated = withPublishedAgo(data, ctx?.date?.iso);
+  if (!skillWantsFullDate(cap)) return dated;
+  const today = 'today' in dated ? null : fullDateText(ctx?.date);
+  return withYearsAgo(cap, today ? { ...dated, today } : dated, stationYear(ctx?.date));
 }
 
 // Direct-call variant for the non-agentic segment path (pool mode, where the
@@ -76,10 +103,10 @@ export function buildSegmentTools(
 // defaults ({} — the agent-steerable `inputs` params are a tool-loop nicety).
 export async function fetchSegmentData(cap: any, ctx: any, state: any): Promise<any> {
   if (typeof cap?.toolFn !== 'function') return null;
-  const services = buildStationServices();
+  const services = servicesForSkill(cap.kind, buildStationServices());
   try {
     const p = Promise.resolve(cap.toolFn(spokenContext(ctx), state, services, cap.config, {}));
-    return repairLegacySkillData(cap, await withTimeout(p, 8000));
+    return withSkillDate(cap, ctx, repairLegacySkillData(cap, await withTimeout(p, 8000)));
   } catch (err: any) {
     return { error: err?.message || String(err) };
   }

@@ -19,7 +19,8 @@ export default function AdminSettings() {
           <code className="bs-code-inline">ADMIN_PASS</code> set when the station was
           installed. In production those credentials are mandatory: the station won't
           start without them, because the admin surface reveals too much to leave open.
-          Signing in lands you on the Dash.
+          Signing in opens the page you asked for, and{' '}
+          <code className="bs-code-inline">/admin</code> on its own opens the Dash.
         </p>
       </section>
 
@@ -45,8 +46,8 @@ export default function AdminSettings() {
         </ul>
         <ManualFigure
           src="/screenshots/admin-dash.webp"
-          alt="The admin Dash: the track on air with a skip button, gauges for listeners, DJ latency and TTS fallback, the queue and booth log on the left, and manual voice, segment fire pads and broadcast switches on the right"
-          caption="The Dash. The track on air and its gauges across the top, the queue and the booth log down the left, and on the right the controls that let you speak through the DJ or fire a segment on demand."
+          alt="The admin Dash, scrolled to the Mixing Desk: a waveform running from the song on air into the next, the queue with a transition between each pair of songs, and below it the manual voice desk beside the booth log"
+          caption="The Dash, from the Mixing Desk down. The song on air runs into the next one, with the queue and its transitions underneath, then the desk for speaking through the DJ beside the booth log. The gauges sit above, and the segment buttons below."
           width={2732}
           height={2048}
         />
@@ -79,7 +80,9 @@ export default function AdminSettings() {
           <li>
             <strong>Shows</strong> — a show is a reusable definition: a name, a topic, a
             persona, a mood. Paint shows onto a weekly grid hour by hour; an empty hour
-            means the station runs autonomously for that hour.
+            means the station runs autonomously for that hour. The topic is the DJ's
+            brief; listeners read the show's listener description on the schedule and
+            the On Now card, or the brief when you leave that empty.
           </li>
           <li>
             <strong>Personas</strong> — the roster of DJ identities, one to ten. Each has
@@ -112,12 +115,20 @@ export default function AdminSettings() {
             applied to every spoken line). Edit the vocabulary and every show, festival,
             and auto-DJ pick draws from it.
           </li>
+          <li>
+            <strong>Music source</strong> — where the music comes from. Four tabs:{' '}
+            <strong>Source</strong> (pick Navidrome, Jellyfin, Plex, a plugin or the demo
+            library, test it and switch), <strong>Source channels</strong> (each source&apos;s
+            health, counts and speed), <strong>Signal path</strong> (the station&apos;s live
+            requests to its library) and <strong>Service matrix</strong> (what each source
+            supports). See <Link href="/manual/music-sources" className="bs-link">Music sources</Link>.
+          </li>
         </ul>
         <div className="bs-manual-figrow">
           <ManualFigure
             src="/screenshots/admin-library.webp"
-            alt="The admin Library page: a headline reading how much of the library the DJ knows, a mood-and-energy tagging progress bar, an acoustic-analysis coverage line, and a list of recently added tracks with their mood tags"
-            caption="Library — how much of the collection is tagged, what the analyzer has measured, and the recently-added tracks still waiting."
+            alt="The admin Library page: a headline reading how much of the library the DJ knows, a bar counting the tracks that can air, a short list of what needs attention, an acoustic-analysis coverage line, and buttons for the library jobs"
+            caption="Library — how much of the collection is tagged, what the analyzer has measured, what needs you, and the jobs you can start."
             width={2732}
             height={2048}
           />
@@ -145,8 +156,8 @@ export default function AdminSettings() {
           </li>
           <li>
             <strong>Library tagger</strong> — the embedding provider and mood-propagation
-            settings behind the mood tags, plus where you kick off a tagging run. It sits
-            under Music Source, since it works on the library that source provides.
+            settings behind the mood tags, plus where you kick off a tagging run. It works
+            on the library your music source provides.
           </li>
           <li>
             <strong>Music Selection</strong> — choose how tracks are selected (Agentic
@@ -172,7 +183,10 @@ export default function AdminSettings() {
           </li>
           <li>
             <strong>LLM provider</strong> — where the model runs and which model writes
-            the DJ's words. See{' '}
+            the DJ's words. Choose <strong>DJ Brain</strong> as the source to run on the
+            hosted brain: paste your key and Save, and the station asks the brain which
+            plan the key is on and wires the studio voice too on Brain Studio. Hidden on a
+            hosted station, which is already wired. See{' '}
             <Link href="/manual/llm" className="bs-link">Models &amp; Tokens</Link>.
           </li>
           <li>
@@ -183,7 +197,7 @@ export default function AdminSettings() {
           </li>
           <li>
             <strong>Web search</strong> — the live-facts backend the skills draw on
-            (DuckDuckGo, Tavily, Brave Search, Keenable, Firecrawl, or a self-hosted SearXNG).
+            (DuckDuckGo, Tavily, Brave Search, Keenable, Parallel, Firecrawl, Outcrawl, SpecStream, or a self-hosted SearXNG).
           </li>
           <li>
             <strong>Archives &amp; Backup</strong> — record the broadcast to hourly files,
@@ -251,8 +265,8 @@ export default function AdminSettings() {
         <div className="bs-manual-figrow">
           <ManualFigure
             src="/screenshots/admin-stats.webp"
-            alt="The admin Stats page: listeners over the last 24 hours as a line chart with now, peak, average and low, a breakdown of top referrers and countries, and an LLM usage panel below"
-            caption="Stats — listeners over the last day, where they arrived from, and, below the fold, the model calls behind every word the DJ said."
+            alt="The admin Stats page: a recap of the week with its busiest hour, top artist and top track, then listeners over the last 24 hours as a line chart and the busiest hours as columns; a listener’s name and a referrer are blurred"
+            caption="Stats — the week in one line, listeners over the last day, and, further down, where they arrived from and the model calls behind every word the DJ said."
             width={2732}
             height={2048}
           />

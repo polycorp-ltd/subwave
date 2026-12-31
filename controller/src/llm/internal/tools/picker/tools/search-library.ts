@@ -6,6 +6,7 @@ import * as embeddings from '../../../../../music/embeddings.js';
 import { requestedRecording, type RequestedRecording } from '../../../../../music/request-match.js';
 import { withoutExplicit } from '../../../../../music/explicit-policy.js';
 import { definePickerTool, toolDeadlineResult } from '../defs.js';
+import { markExactRequest } from '../exact-request.js';
 
 // A query is a name, a title or a few genre/vibe words. The cap bounds what one
 // call can send to Navidrome and to the embedding provider.
@@ -37,9 +38,10 @@ export default definePickerTool({
     // already dropped blocked rows, so a blocked ask reads as not found and
     // never as held, and what a clean show holds back goes the same way here:
     // told "held", the model tells the listener it just played. `held` counts
-    // exact hits that are not free to air: collect
-    // relaxes soft recency rather than starve, so a lone hit on cooldown or in
-    // the queue comes back, and only the recency set can say so. It stays
+    // exact hits that are not free to air: `keepRecent` brings a hit on cooldown
+    // or in the queue back when there is no fresh copy, and only the recency set
+    // can say so. Without it a tool that ran beside this one, and showed a fresh
+    // track first, dropped the hit and the ask was lost. It stays
     // offered, because the agent's cooldown and queue.push then refuse it by
     // name, as Direct refuses a named recording rather than swapping it. A
     // failed look-up costs nothing but itself: the model's own search still runs.
@@ -58,12 +60,12 @@ export default definePickerTool({
       // A parallel call in this round may have shown one already. That is the
       // model holding it, not the track being filtered.
       const unseen = exact.filter((song) => !seen.has(song.id));
-      const pinned = collect(unseen, ASK_CAP, { order: 'source' });
+      const pinned = collect(unseen, ASK_CAP, { order: 'source', keepRecent: true });
       return { pinned, held: pinned.length ? pinned.filter((song) => scope.recentIds.has(song.id)).length : unseen.length };
     };
 
     return tool({
-      description: 'Search the library for something NAMED — an artist, a song title, or a real genre word (e.g. "jazz", "punjabi"). Pass a title or an artist alone, never "X by Y": every word must match, so "by" alone finds nothing. Falls back to vibe search when nothing matches literally, so "punjabi r&b romantic" also works. Not for browsing by feel: a mood, an energy or "something like what\'s on now" belongs to tracksByMood, tracksByEnergy and the similarity tools, which read the station\'s own tagging instead of guessing from text.',
+      description: 'Search the library for something NAMED: an artist, a song title, or a real genre word ("jazz", "punjabi"). Pass a title or an artist alone, never "X by Y" (every word must match). Falls back to vibe search when nothing matches literally. For a mood, an energy or "something like what\'s on now", use tracksByMood, tracksByEnergy or the similarity tools instead.',
       inputSchema: z.object({
         query: z.string().max(QUERY_MAX_CHARS).describe('an artist name, song title, genre, or vibe'),
       }),
@@ -117,7 +119,13 @@ export default definePickerTool({
           }
           if (abortSignal?.aborted) return toolDeadlineResult('searchLibrary');
           const out = [...pinned, ...collect(songs)];
-          if (out.length > 0) return heldNote ? { tracks: out, note: heldNote } : out;
+          if (out.length > 0) {
+            const answer = heldNote ? { tracks: out, note: heldNote } : out;
+            // One exact recording the listener asked to play ends the request
+            // agent's search (exact-request.ts). Two stay the model's choice,
+            // and so does a pin the words do not plainly ask to play.
+            return ask && pinned.length === 1 && ask.asksToPlay(pinned[0]) ? markExactRequest(answer, pinned[0].id) : answer;
+          }
           // Nothing usable from search3 — fall back to semantic embedding search
           // over the library (same path as searchByLyrics) so vibe queries still
           // return tracks. No-op when embeddings aren't set up.

@@ -35,8 +35,10 @@ await db.open({ embeddingDim: 8, adoptStoredDim: true });
 const sql = { prepare: (q: string) => db.requireDb().prepare(q), exec: (q: string) => db.requireDb().exec(q) };
 
 type Row = { facet: string; status: string; version: number; reason: string | null; attempts: number; source: string | null };
+// The analysis facets only: the year facet (MusicBrainz) has its own suite,
+// scripts/original-year-facet.test.ts.
 const rows = (id: string): Record<string, Row> => Object.fromEntries(
-  (sql.prepare('SELECT facet, status, version, reason, attempts, source FROM track_facet_status WHERE track_id = ?')
+  (sql.prepare('SELECT facet, status, version, reason, attempts, source FROM track_facet_status WHERE track_id = ? AND facet <> \'year\'')
     .all(id) as Row[]).map((r) => [r.facet, r]),
 );
 const brief = (id: string) => Object.fromEntries(
@@ -56,7 +58,6 @@ db.upsertTrackAnalysis('full', {
   bpm: 120, musicalKey: 'Am', loudnessLufs: -10, peakDb: -1,
   outro: { startMs: 230_000, ending: 'fade', vocalRanges: [] } as never,
   tailSilenceMs: 2_000, tailStartMs: 238_000, vocalRanges: [{ startMs: 1000, endMs: 9000 }] as never,
-  stemsAttempted: true,
 });
 db.upsertTrackAudioVector('full', clap());
 // Capped download: head + loudness, no tail.
@@ -86,14 +87,15 @@ await test('the table is created outside the user_version chain', () => {
 });
 
 await test('a fully analysed track seeds ok on every facet', () => {
-  const r = db.requireDb().prepare('SELECT facet, status, source FROM track_facet_status WHERE track_id = ?').all('full') as Row[];
-  assert.equal(r.length, 6);
+  const r = db.requireDb().prepare('SELECT facet, status, source FROM track_facet_status WHERE track_id = ? AND facet <> \'year\'').all('full') as Row[];
+  // Every facet a head analysis produces; the whole-file edges are their own pass, and year is no analysis.
+  assert.equal(r.length, db.FACETS.length - 2);
   assert.ok(r.every((x) => x.status === 'ok' && x.source === 'seed'), JSON.stringify(r));
 });
 
 await test('a capped track seeds its tail as unmeasurable — the rows a tail bump will re-target', () => {
   const r = Object.fromEntries((db.requireDb().prepare(
-    'SELECT facet, status, reason FROM track_facet_status WHERE track_id = ?').all('capped') as Row[])
+    'SELECT facet, status, reason FROM track_facet_status WHERE track_id = ? AND facet <> \'year\'').all('capped') as Row[])
     .map((x) => [x.facet, `${x.status}${x.reason ? ':' + x.reason : ''}`]));
   assert.deepEqual(r, { head: 'ok', loudness: 'ok', tail: 'unmeasurable:tail-not-measured' });
 });
@@ -116,8 +118,8 @@ await test('an older analysis_version and an un-analysed track have no head row'
 
 await test('a failed track carries its attempts on every facet', () => {
   const r = db.requireDb().prepare(
-    'SELECT facet, status, attempts, reason FROM track_facet_status WHERE track_id = ?').all('failed') as Row[];
-  assert.equal(r.length, 6);
+    'SELECT facet, status, attempts, reason FROM track_facet_status WHERE track_id = ? AND facet <> \'year\'').all('failed') as Row[];
+  assert.equal(r.length, db.FACETS.length - 1);
   assert.ok(r.every((x) => x.status === 'failed' && x.attempts === 2 && x.reason === 'decode failed'));
 });
 
@@ -175,7 +177,9 @@ await test('a later full pass turns the tail ok at the current version', () => {
   });
   const r = rows('fresh');
   assert.equal(r.tail.status, 'ok');
-  assert.equal(r.tail.version, db.FACET_VERSIONS.tail);
+  // The end-of-file window is v1 until edges place it (v2) and the placed
+  // window carries its loudness curve (v3; tail-placement.test.ts).
+  assert.equal(r.tail.version, 1);
   assert.equal(r.tail.source, 'full');
 });
 
@@ -189,28 +193,30 @@ await test('a tail kept by COALESCE keeps the version it was measured at', () =>
     bpm: 128, musicalKey: 'F', source: 'full',
     outro: { startMs: 220_000, ending: 'cold' } as never, tailSilenceMs: 500, tailStartMs: 239_500,
   });
-  assert.equal(rows('fresh').tail.version, db.FACET_VERSIONS.tail);
+  assert.equal(rows('fresh').tail.version, 1, 'the end-of-file window (v1)');
 });
 
 await test('a tail version bump settles for a track whose tail is still unmeasurable', () => {
   db.upsertTrackMeta('notail', { title: 'notail', artist: 'A', album: 'B', duration: 240 });
+  // With edges stored, an unmeasurable answer is the placed window's own.
+  db.writeFacetResults('notail', { source: 'url', edges: { leadMs: 0, tailMs: 400, durationMs: 240_000 } });
   db.upsertTrackAnalysis('notail', { bpm: 110, musicalKey: 'G', loudnessLufs: -11, source: 'full' });
   assert.equal(rows('notail').tail.status, 'unmeasurable');
   // Simulate FACET_VERSIONS.tail being bumped past the stored row.
   d.prepare(`UPDATE track_facet_status SET version = ? WHERE track_id = 'notail' AND facet = 'tail'`)
     .run(db.FACET_VERSIONS.tail - 1);
   assert.ok(db.facetNeedsIds('tail').includes('notail'));
-  // The retry still cannot measure the tail: that answer is the new version's.
-  db.upsertTrackAnalysis('notail', { bpm: 110, musicalKey: 'G', loudnessLufs: -11, source: 'full' });
+  // The retry, placed from the edges, still cannot measure the tail: that
+  // answer is the new version's.
+  db.upsertTrackAnalysis('notail', { bpm: 110, musicalKey: 'G', loudnessLufs: -11, source: 'full', tailVersion: 2 });
   const t = rows('notail').tail;
   assert.deepEqual([t.status, t.version, t.reason, t.source],
     ['unmeasurable', db.FACET_VERSIONS.tail, 'tail-not-measured', 'full']);
   assert.ok(!db.facetNeedsIds('tail').includes('notail'), 'a settled tail must leave the needs scope');
-  // Same for a capped retry: terminal, with the capped reason.
-  d.prepare(`UPDATE track_facet_status SET version = ? WHERE track_id = 'notail' AND facet = 'tail'`)
-    .run(db.FACET_VERSIONS.tail - 1);
+  // A capped retry read the end-of-file window, not the placed one: it keeps
+  // the capped reason and stays due (tail-placement.test.ts).
   db.upsertTrackAnalysis('notail', { bpm: 110, musicalKey: 'G', loudnessLufs: -11, source: 'capped' });
-  assert.deepEqual([rows('notail').tail.version, rows('notail').tail.reason], [db.FACET_VERSIONS.tail, 'capped-download']);
+  assert.deepEqual([rows('notail').tail.version, rows('notail').tail.reason], [db.FACET_VERSIONS.tail - 1, 'capped-download']);
   assertConsistent();
 });
 
@@ -250,7 +256,7 @@ await test('failures count per facet and leave scope at the limit, like the lega
   for (let i = 0; i < db.MAX_ANALYSIS_FAILURES; i++) db.recordAnalysisFailure('bad', 'not audio');
   assert.equal(brief('bad').head, `failed×${db.MAX_ANALYSIS_FAILURES}`);
   assert.equal(rows('bad').head.source, null, "'seed' is only for rows the seed wrote");
-  for (const f of ['head', 'clap', 'vocal', 'stems'] as const) {
+  for (const f of ['head', 'clap', 'vocal'] as const) {
     assert.ok(!db.facetNeedsIds(f).includes('bad'), `${f} still targets a dead track`);
   }
   assertConsistent();
@@ -280,14 +286,20 @@ await test('clearing failures puts the track back in scope', () => {
 });
 
 await test('re-analyze (clearAnalysis) mirrors exactly what it clears', () => {
-  db.clearAnalysis({ keepVocal: true, clearStems: false });
+  db.clearAnalysis({ keepVocal: true });
   const b = brief('full');
-  assert.deepEqual(b, { vocal: 'ok', stems: 'ok' });
-  // The head-only vocal row's outro is gone, so it is no longer due.
-  assert.ok(!db.facetNeedsIds('vocal').includes('headonly'));
+  // Kept vocal keeps the tail too: outro_json holds the tail's vocal ranges (#2255).
+  assert.deepEqual(b, { tail: 'ok', vocal: 'ok' });
+  assert.deepEqual(db.getTrack('full')?.tailVocalRanges, [], 'the instrumental tail is still measured');
+  // The head-only row's outro is still there without tail vocals, so it stays due.
+  const headOnly = rows('headonly').vocal;
+  assert.equal(headOnly?.reason, 'head-only');
+  assert.equal(headOnly?.version, db.FACET_VERSIONS.vocal - 1);
+  assert.ok(db.facetNeedsIds('vocal').includes('headonly'));
+  assert.ok(db.needsVocalIds(undefined, true).includes('headonly'));
   assertConsistent();
   db.clearAnalysis();
-  assert.deepEqual(brief('full'), { stems: 'ok' });
+  assert.deepEqual(brief('full'), {});
   assertConsistent();
 });
 
@@ -319,8 +331,12 @@ for (const facet of ['tail', 'loudness'] as const) {
 
   await test(`a first ${facet}-only unmeasurable answer survives resync and reopening`, async () => {
     const id = `terminal-${facet}`;
-    const reason = facet === 'tail' ? 'capped-download' : 'no-loudness-meter';
+    // A placed tail window is never refused for the cap, so a terminal tail
+    // answer is one the placed window gave.
+    const reason = facet === 'tail' ? 'tail-not-reached' : 'no-loudness-meter';
     db.upsertTrackMeta(id, { title: id, duration: 240 });
+    // A tail answer settles only once edges can place the window.
+    if (facet === 'tail') db.writeFacetResults(id, { source: 'url', edges: { leadMs: 0, tailMs: 400, durationMs: 240_000 } });
     db.writeFacetResults(id, { source: 'capped', [facet]: { unmeasurable: reason } });
     const expected = { status: 'unmeasurable', reason, version: db.FACET_VERSIONS[facet] };
     const answer = () => {
@@ -359,6 +375,9 @@ await test('terminal facet answers follow id adoption and are removed by analysi
   db.writeFacetResults('terminal-old', { source: 'capped', tail: { unmeasurable: 'capped-download' } });
   db.moveFacetRows('terminal-old', 'terminal-new');
   db.syncTrackFacets('terminal-new');
+  // Adoption deletes the old track; here it stays, so it re-derives the year
+  // row every track carries.
+  db.syncTrackFacets('terminal-old');
   assert.equal(rows('terminal-new').tail.reason, 'capped-download');
   assert.equal(rows('terminal-new').head, undefined);
   db.clearAnalysis();

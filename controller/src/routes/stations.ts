@@ -8,12 +8,15 @@ import express from 'express';
 import { requireAdmin } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validate.js';
 import { stationCreateSchema, stationRenameSchema, type StationCreate } from '../schemas/station.js';
-import { config, STATE_ROOT } from '../config.js';
+import { STATE_ROOT, STEMS_DIR } from '../config.js';
+import { storedNavidrome } from '../setup/config.js';
 import { envHasNavidrome } from '../setup/firstRun.js';
 import { MAX_STATIONS } from '../stations/pure.js';
 import * as settings from '../settings.js';
 import * as manager from '../stations/manager.js';
 import { restartLiquidsoap } from '../broadcast/liquidsoap-control.js';
+import { flushPendingState } from '../state-flush.js';
+import { holdStateFileCheck } from '../music/library-file-watch.js';
 
 export const router = express.Router();
 
@@ -74,6 +77,8 @@ function scheduleSwitchExit(): void {
         // best-effort; worst case is a manual restart
       }
     }
+    // Into the outgoing station's own dir: state paths are fixed at boot.
+    flushPendingState();
     process.exit(0);
   });
 }
@@ -96,21 +101,32 @@ router.get('/stations', requireAdmin, (req, res) => {
 // createStation runs the same schema again as the chokepoint, since it is
 // reachable without this route.
 router.post('/stations', requireAdmin, validateBody(stationCreateSchema), async (req, res) => {
+  // A first create converts the root, which renames the open library.db and
+  // playlists.db into stations/main before the switch exit: the state file watch
+  // must not read that as the files going missing. Held from before anything
+  // moves; released unless a switch follows (music/library-file-watch.ts).
+  const releaseFileCheck = holdStateFileCheck('station conversion');
+  let switching = false;
   try {
     const { name, mode } = req.body as StationCreate;
+    // The station's own Navidrome connection, never the live one: on a
+    // music-router station the live connection is the router (#692).
+    const navidrome = await storedNavidrome();
     const { id, converted } = await manager.createStation(STATE_ROOT, {
       name,
       mode,
       currentName: currentName(),
+      relocatedStems: STEMS_DIR || undefined,
       currentNavidrome: {
-        url: config.navidrome.url,
-        user: config.navidrome.user,
-        pass: config.navidrome.password,
+        url: navidrome.url,
+        user: navidrome.user,
+        pass: navidrome.password,
       },
     });
     // Conversion moved this station's files under stations/main, so the process
     // is now reading a stale root and must restart.
     res.status(converted ? 202 : 201).json({ ok: true, id, converted, switching: converted });
+    switching = converted;
     if (converted) scheduleSwitchExit();
   } catch (err) {
     // converted:true means the legacy-root conversion is already durable on disk,
@@ -123,10 +139,13 @@ router.post('/stations', requireAdmin, validateBody(stationCreateSchema), async 
       res.status(500).json({
         error: err.message, fieldErrors, converted: true, switching: true,
       });
+      switching = true;
       scheduleSwitchExit();
       return;
     }
     res.status(400).json({ error: (err as Error).message, fieldErrors });
+  } finally {
+    if (!switching) releaseFileCheck();
   }
 });
 

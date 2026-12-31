@@ -20,10 +20,10 @@
 export const BOOTH_CARRY_MAX_TURNS = 12;
 /** Only turns this close before the boundary are carried, so a roll after
  *  long downtime (or a quiet outgoing show) carries little or nothing. */
-export const BOOTH_CARRY_LOOKBACK_MS = 30 * 60_000;
+const BOOTH_CARRY_LOOKBACK_MS = 30 * 60_000;
 /** How long after the boundary GET /session keeps serving the carry. After
  *  this the payload is byte-identical to the no-carry shape. */
-export const BOOTH_CARRY_TTL_MS = 30 * 60_000;
+const BOOTH_CARRY_TTL_MS = 30 * 60_000;
 
 export interface BoothTurn {
   t: string;
@@ -70,7 +70,11 @@ export interface BoothBoundary {
 
 function eligible(turn: BoothTurn | null | undefined, cutoffMs: number): boolean {
   if (!turn || typeof turn.text !== 'string' || !turn.text.trim()) return false;
-  if (turn.kind === 'sfx' || turn.role === 'event') return false;
+  if (turn.kind === 'sfx') return false;
+  // Events are the agent's plumbing, except an operator's press
+  // (operator-lines.ts): a takeover writes its line just before the roll it
+  // causes, and the carry is what keeps it in the feed.
+  if (turn.role === 'event' && turn.kind !== 'operator') return false;
   const t = Date.parse(turn.t);
   return Number.isFinite(t) && t >= cutoffMs;
 }

@@ -75,6 +75,47 @@ export function feedState(st: StationState): StationState {
   return rest;
 }
 
+/** How far ahead of now a `heardAt` is believed: a jingle's length plus the
+ *  outgoing tail, with room to spare. The controller drops anything past 180 s. */
+export const HEARD_MAX_AHEAD_MS = 180_000;
+
+/** The on-air track's start on the live edge, from /state, as epoch ms, or NaN
+ *  when /state can't say (another track, no stamp, a server clock skewed into
+ *  the future). Prefers `heardAt`, when the track was first heard after a
+ *  between-tracks jingle (#2519): the stamp is taken as the outgoing track's
+ *  tail is fed, a tail and a jingle before the track is heard, so counting
+ *  from it runs elapsed time and progress ahead and flips the title early.
+ *  `heardAt` may sit in the future while the jingle plays; `startedAt` (capped
+ *  at the server's now) still carries the skew check. */
+export function serverTrackStartMs(
+  npTitle: string | null | undefined,
+  cur: { title?: string; startedAt?: string; heardAt?: string } | null | undefined,
+  nowMs: number,
+  outputStartedAt?: number,
+): number {
+  if (!npTitle || !cur || cur.title !== npTitle || !cur.startedAt) return NaN;
+  const started = Date.parse(cur.startedAt);
+  if (!Number.isFinite(started) || started > nowMs) return NaN;
+  if (typeof outputStartedAt === 'number' && outputStartedAt > 0 && outputStartedAt <= nowMs) return outputStartedAt;
+  if (cur.heardAt) {
+    const heard = Date.parse(cur.heardAt);
+    if (Number.isFinite(heard) && heard >= started && heard <= nowMs + HEARD_MAX_AHEAD_MS) return heard;
+  }
+  return started;
+}
+
+/** The track's start as measured in the final mix. `outputStartedAt` moves on
+ *  when a stem clip hands over to the track's own file, tens of seconds in, so
+ *  the song's own start wins. */
+export const measuredStart = (np: Pick<NowPlayingTrack, 'outputStartedAt' | 'outputTrackStartedAt'> | null | undefined) =>
+  np?.outputTrackStartedAt ?? np?.outputStartedAt;
+
+/** The track as a listener's progress bar runs it: `duration` is all the time
+ *  it is on air, the stem clips the station leaves out of it included. */
+export function onAirTrack(np: NowPlayingTrack | null): NowPlayingTrack | null {
+  return np?.onAirSec ? { ...np, duration: np.onAirSec } : np;
+}
+
 // 5s polling of /now-playing + /state + /session, paused while the tab is
 // hidden (with an immediate refetch on return).
 //
@@ -167,12 +208,8 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
         // hidden at the transition would stamp Date.now() mid-track. Guarded to
         // the matching track and to plausible values; a server clock skewed into
         // the future falls back to first-seen.
-        const cur = (stRes as StationState & { current?: { title?: string; startedAt?: string } }).current;
-        let serverStart = NaN;
-        if (np?.title && cur && cur.title === np.title && cur.startedAt) {
-          const t = Date.parse(cur.startedAt);
-          if (Number.isFinite(t) && t <= Date.now()) serverStart = t;
-        }
+        const cur = (stRes as StationState & { current?: { title?: string; startedAt?: string; heardAt?: string } }).current;
+        const serverStart = serverTrackStartMs(np?.title, cur, Date.now(), measuredStart(np));
         // Shift into listener-time: serverStart is the live edge, and the audio
         // reaches this listener leadMs later (issue #1114).
         const leadMs = leadMsRef.current;
@@ -200,10 +237,10 @@ export function useStationFeed({ leadTrimMs = 0 }: StationFeedOptions = {}): Sta
           }
         } else {
           if (Number.isFinite(serverStart)) {
-            // Same track: converge on the server stamp without re-render noise
-            // inside ±2.5s.
+            // Accept measured corrections even inside the queue estimate tolerance.
+            const measured = serverStart === measuredStart(np);
             setTrackStartedAt(prev =>
-              prev != null && Math.abs(audibleAt - prev) <= 2500 ? prev : audibleAt,
+              !measured && prev != null && Math.abs(audibleAt - prev) <= 2500 ? prev : audibleAt,
             );
           }
           // Metadata enrichment (genres, bpm, cover) lands on later polls for a

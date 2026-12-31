@@ -3,8 +3,8 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import Masthead from '@/components/landing/Masthead';
-import StationFooter from '@/components/landing/StationFooter';
+import Masthead from '@/components/landing/MastheadView';
+import DialFooter from '@/components/landing/DialFooterView';
 
 // reset() clears the boundary but does not refetch failed server data. Pair it with
 // router.refresh() to retry the server render.
@@ -76,8 +76,8 @@ export default function Error({
             </p>
           )}
         </article>
-        <StationFooter />
       </main>
+      <DialFooter />
     </div>
   );
 }

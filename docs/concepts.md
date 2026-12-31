@@ -42,25 +42,27 @@ dial picks one of two style directives:
 | Dial | Low band says | High band says |
 | --- | --- | --- |
 | **Humour** | Play it straight; keep any wit rare and understated. | Lean into dry, playful wit; an aside or a wink is welcome. |
-| **Local Colour** | Keep it universal; skip local references and place-specific colour. | Lean on the local setting (the town, the weather, the hour) as texture. |
+| **Local Colour** | Keep it universal; skip local references and place-specific colour. | Lean on the local setting (the town, the hour) as texture. |
 | **Warmth** | Keep a cool, dry distance; let the music carry the warmth. | Be warm and earnest; speak to the listener like a friend. |
 
 **Local Colour specifically** governs how much the DJ reaches for *where and
-when you are* — your town, today's weather, the hour — as material. Turned up,
-links start with the drizzle outside; turned down, the same DJ could be
-broadcasting from anywhere.
+when you are* — your town and the hour — as material. Turned up, a link
+might open on the late hour or the town; turned down, the same DJ could be
+broadcasting from anywhere. It leaves the weather out on purpose: links,
+idents and handoffs are given no forecast, so a dial that asked for it got
+invented weather. The weather skill is where the forecast goes on air.
 
 Three things it does **not** do:
 
-- It doesn't add facts. The place name, weather and clock come from the station
-  context regardless; the dial only decides whether the DJ leans on them.
+- It doesn't add facts. The place name and the clock come from the station
+  context regardless, and the weather reaches only the segments given it (the
+  weather skill, or any skill whose `context:` lists it); the dial only decides whether the DJ leans on them.
 - It doesn't invent a second location. Exactly one place name reaches any
   prompt (the on-air location you set under Settings → Station). If the DJ names
   a different city, that's the model improvising, not the dial. Drop
   `{location}` from the DJ prompt template and the station hands that place to
   no prompt: the weather arrives without it, and every prompt tells the DJ not
-  to say where you are, so a high dial leans on the weather and the hour
-  instead.
+  to say where you are, so a high dial leans on the hour instead.
 - A persona left at the defaults renders a **byte-identical** prompt to a
   station that never had the dials, which is why upgrading changes nothing.
 
@@ -142,16 +144,29 @@ They sound like alternatives. They're layers — a show can *use* playlists.
 |  | Playlist | Show |
 | --- | --- | --- |
 | **What it is** | A named set of tracks | A block of programming on the schedule |
-| **Lives in** | Navidrome (SUB/WAVE reads it over Subsonic) | `state/schedule.json`, edited in admin |
+| **Lives in** | Your music server, or the station itself | `state/schedule.json`, edited in admin |
 | **Has a time** | No | Yes — that's the point |
 | **Has a persona / theme / topic** | No | Yes |
 | **Where** | Admin → Playlists | Admin → Shows, Admin → Shows → Schedule |
 
-A **playlist** is just tracks. You can build one by hand in Navidrome, or let
+A **playlist** is just tracks. You can build one by hand on your music server, or let
 the playlist builder assemble one from a description ("late-night driving,
 mostly instrumental, 90 minutes") — it merges candidates from the same vector,
 mood and similarity machinery the picker uses, then makes one model call to
 select and order them into an energy arc.
+
+Saving one asks where to keep it:
+
+- **On the music server**, your other music apps see it too. It only holds tracks
+  from that server's own library, and it stays behind if you change server.
+- **On the station**, it works with any music source, even a folder of files that
+  has no playlists of its own. It can mix tracks from combined libraries, and it
+  follows your music through a change of source. Other apps don't see it.
+
+The music server is where a new one goes unless you pick, except when it can't
+hold playlists or the station plays several libraries as one. A track that leaves
+your library keeps its place in a station playlist, marked *Not in library*, and
+plays again if it comes back.
 
 A **show** is an hour (or several) with an identity: which persona is on air,
 which theme the player wears, what the show is about, and a set of music
@@ -167,10 +182,17 @@ A show can be **anchored** to one or more playlists. Then:
 - **Anchored + strict** — the playlist union is the show's entire universe.
   Every off-playlist candidate is dropped before ranking.
 
-If a show pins playlists that resolve to nothing (deleted and recreated in
-Navidrome, so the id moved), the anchor is **ignored and logged** — including a
+If a show pins playlists that resolve to nothing (deleted and recreated on
+the music server, so the id moved), the anchor is **ignored and logged** — including a
 note that the strict toggle had no effect. The show still airs; it just airs
 unanchored. Re-select the playlists in the show editor to fix it.
+
+A show can also **close listener requests** while it is on air (the show
+editor's *Close listener requests*), for a live set or an album played start to
+finish. Every player says so before anyone types, and a request sent anyway is
+turned away with the same line. A listener request taken before the show
+starts that would air inside it is dropped before it reaches the mixer, and
+the booth log says so. What you queue yourself still plays.
 
 ### Rules of thumb
 
@@ -182,48 +204,37 @@ unanchored. Re-select the playlists in the show editor to fix it.
 
 ## The stem cache
 
-**Where:** Admin → Settings → Stems.
+**Where:** Admin → Settings → Stems. Admin → Library → Stems plays a demo of what
+stems are, lists anything stopping them on this station, and shows which recent
+song changes used them.
 
-Stem-blend transitions mix the outgoing and incoming tracks by *instrument*
-rather than crossfading two finished mixes: the outgoing drums duck out under
-the incoming bass, vocals clear before the new vocal enters. Doing that needs
-the four separated stems (drums, bass, other, vocals) for both sides of the
-seam.
+Stem mixes join two songs by *instrument* rather than crossfading two finished
+mixes: the singers swap at one moment, the basslines change hands on one bar
+line, and the drums carry over. Doing that needs four separated stems (drums,
+bass, other, vocals) for both sides of the join.
 
-Separating stems takes far longer than the gap between two tracks, so it can't
-happen at the seam. The analyzer separates them **during analysis** and writes
-a head window (first 40s) and a tail window (last 20s) as FLAC under
-`state/stems/<trackId>/`. A transition render is then a fast mix of cached
-files.
+**The station separates them as each pair is picked**, only the few seconds
+around the join, so stem mixes work with nothing stored. The cache is optional:
+with it on, those windows are kept, and the next mix that needs the same one is
+ready sooner.
 
-### The trade-off
+### The cost
 
-The cost is disk, and it is the only cost — the separation is paid for during
-analysis whether you keep the output or not.
+- The default budget is **15 GB** (Settings → Stems). Kept windows and old
+  stems both count towards it.
+- A pair with no time to separate, or that doesn't suit a stem mix, gets the
+  normal transition. That is not a failure.
 
-- Budget one is **~13–25 MB per track**. The ceiling is 25 MB; real caches run
-  nearer 13 MB, because stem FLACs are mostly quiet channels and compress hard.
-- The default budget is **15 GB**, so roughly 600–1,200 tracks.
-- Past the budget, an LRU sweep evicts the least recently used directories.
+### Old stems
 
-The thing that surprises people: **a blend needs stems on *both* tracks of a
-pair.** With half the library cached, far fewer than half your seams blend —
-most fall back to a plain crossfade, which is not a failure, just the ordinary
-behaviour. That is the honest reason to raise the budget: coverage of pairs,
-not coverage of tracks. `subwave doctor` says this outright, with the track
-count your current budget actually holds.
+Versions before this one could save stems for whole tracks during analysis,
+under `state/stems/<trackId>/`, at about 13 to 25 MB each. **Nothing uses those
+any more.** Admin → Settings → Stems shows how much space they take, and
+**Delete old stems** clears them. Until you do, the hourly sweep keeps them
+inside the budget.
 
-### Sizing it
-
-- **Small library (a few thousand tracks)** — raise the budget until it covers
-  the lot and let the analysis pass backfill.
-- **Large library (tens of thousands)** — the budget will always bind. Blends
-  will land on the tracks that happen to be cached.
-- **Short on disk** — turn the cache off. Every seam becomes a crossfade and
-  nothing else changes.
-- **Moving it to a bigger disk** — bind-mount your disk at
-  `<state>/stems`. There is no path setting; the mount is the mechanism.
-  Mount it world-writable, or the analyzer (a different uid) can't write to it.
+To put the cache on a bigger disk, see
+[Putting the stem cache or the archive on another disk](deployment.md#putting-the-stem-cache-or-the-archive-on-another-disk).
 
 ---
 
@@ -313,7 +324,9 @@ overrides both — a scheduled slot is an explicit operator decision.
 There are two hearts, and they are not the same signal.
 
 - **The listener heart**, on the player. One like per apparent listener per
-  *airing* — the same song aired again later is likeable again. Listeners have
+  *airing* — the same song aired again later is likeable again. A player
+  names the song it is showing, so one that has just ended at the station, and
+  is still playing for the listener, takes its like. Listeners have
   no accounts, so "apparent listener" is an HMAC of the IP; the raw address is
   never stored, and everyone behind one NAT shares a key. It's lightweight
   dedup, not identity.
@@ -341,14 +354,19 @@ curation you set by hand, which is not.
 
 ### Clearing them
 
-Yes. Per track, from the row actions in **Admin → Library**:
+Yes. Per track, in **Admin → Library**:
 
-- **Un-heart** as the operator — removes only your heart. If it was the last
-  like standing and Navidrome starring is on, the track is unstarred there too.
-- **Clear likes** — drops the listener likes on that track as well.
+- **Un-heart** (the row's heart) as the operator — removes only your heart. If
+  it was the last like standing and Navidrome starring is on, the track is
+  unstarred there too.
+- **Clear all likes** — drops the listener likes on that track as well. It sits
+  in the track editor (the row's pencil, "Edit infos manually"; "Edit infos" in
+  the phone row menu) beside **Clear tags**, shown while the track has likes,
+  and in the phone row menu.
 
 Note the asymmetry: un-hearting as the operator leaves listener likes in place;
-**Clear likes** removes both.
+**Clear all likes** removes both, and is how a track that only listeners liked
+leaves the Liked list, even after it has left the library.
 
 To wipe the whole store there is no button — it's `DELETE /likes` on the admin
 API:

@@ -17,7 +17,7 @@ export const PROVIDER_GROUPS = ['network', 'vendor', 'gateway'] as const;
 export type ProviderGroup = (typeof PROVIDER_GROUPS)[number];
 
 // The reasoning rules in capabilities.ts a fixed-endpoint gateway can pick.
-export type GatewayReasoningRule = 'openaiModels' | 'minimalWhenOff' | 'vendorRouted';
+export type GatewayReasoningRule = 'openaiModels' | 'noneWhenOff' | 'vendorRouted' | 'openaiModelsElseNone';
 
 export interface LlmProviderEntry {
   id: string;
@@ -50,6 +50,9 @@ export interface LlmProviderEntry {
   // Present when the provider serves text embeddings. defaultModel is what an
   // empty model field resolves to; suggestions fill the admin model picker.
   embedding?: { defaultModel: string; suggestions?: readonly { id: string; dim: number }[] };
+  // The provider's key in models.dev's price catalogue, for the Stats cost
+  // estimate (stats.ts), where it differs from `id`.
+  modelsDevId?: string;
 }
 
 const OPENAI_EMBEDDING_MODELS = [
@@ -103,8 +106,21 @@ export const LLM_PROVIDER_CATALOG: readonly LlmProviderEntry[] = [
     id: 'requesty', label: 'Requesty', longLabel: 'Requesty (multi-vendor aggregator)', blurb: 'Multi-vendor aggregator',
     group: 'gateway', kind: 'cloud', envVar: 'REQUESTY_API_KEY', keyPlaceholder: 'Requesty API key',
     exampleModel: 'openai/gpt-4o-mini', cliLabel: 'Requesty — multi-vendor',
-    openaiCompatible: { baseUrl: 'https://router.requesty.ai/v1', reasoning: 'minimalWhenOff' },
+    openaiCompatible: { baseUrl: 'https://router.requesty.ai/v1', reasoning: 'noneWhenOff' },
     embedding: { defaultModel: 'openai/text-embedding-3-small', suggestions: VENDOR_PREFIXED_OPENAI_EMBEDDING_MODELS },
+  },
+  {
+    // Bare ids from many vendors (gpt-5.4-mini, claude-haiku-5.5,
+    // deepseek-v4.1-flash), not `vendor/model`: OpenAI's own rule for OpenAI
+    // ids (dotted GPT-5s reject 'minimal', #2097), 'none' when off for the
+    // rest, or a thinking-by-default model (DeepSeek) thinks with reasoning off.
+    // GET /models answers a bad or missing bearer with 401 invalid_api_key.
+    id: 'cheaperinference', label: 'Cheaper Inference', longLabel: 'Cheaper Inference (multi-vendor aggregator)',
+    blurb: 'Multi-vendor aggregator',
+    group: 'gateway', kind: 'cloud', envVar: 'CHEAPER_INFERENCE_API_KEY', keyPlaceholder: 'Cheaper Inference API key',
+    exampleModel: 'gpt-5.4-mini', cliLabel: 'Cheaper Inference — multi-vendor',
+    openaiCompatible: { baseUrl: 'https://api.cheaperinference.com/v1', reasoning: 'openaiModelsElseNone' },
+    embedding: { defaultModel: 'text-embedding-3-small', suggestions: OPENAI_EMBEDDING_MODELS },
   },
   {
     id: 'anthropic', label: 'Anthropic', longLabel: 'Anthropic (Claude)', blurb: 'Claude · cloud',
@@ -132,6 +148,7 @@ export const LLM_PROVIDER_CATALOG: readonly LlmProviderEntry[] = [
     id: 'gateway', label: 'AI Gateway', longLabel: 'Vercel AI Gateway (multi-vendor aggregator)', blurb: 'Vercel · multi-vendor',
     group: 'gateway', kind: 'cloud', envVar: 'AI_GATEWAY_API_KEY', keyPlaceholder: 'gateway API key',
     exampleModel: 'anthropic/claude-sonnet-4-5', cliLabel: 'Vercel AI Gateway — multi-vendor',
+    modelsDevId: 'vercel',
   },
 ];
 

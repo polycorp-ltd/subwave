@@ -2,11 +2,15 @@
 // confirms that ID exists. Deleted tracks and unchanged canonical IDs still prune normally.
 // #5824.
 
+import { BPM_STAMP_SQL } from './bpm-review.js';
 import { requireDb } from './handle.js';
-import { moveFacetRows, syncTrackFacets } from './facets.js';
+import { stemBeatsCuesReady } from './schema.js';
+import { WHOLE_FILE_LOUDNESS_EXTRAS, moveFacetRows, syncTrackFacets } from './facets.js';
 import { touchGenreInputs } from './genre-inputs.js';
 import { canonicalId } from '../id-canonical.js';
+import { matchByMetadata as matchByMetadata_, type TrackIdentityRow } from '../source-switch.js';
 import { SEARCH_KEY_DDL } from './search-keys.js';
+import { yearSourceKept } from '../original-year-policy.js';
 
 // Carry physical track columns by default, excluding ID/generated columns and walk-owned
 // metadata. columnPlan and the drift test require every column to be classified.
@@ -22,10 +26,14 @@ const NEVER_WRITTEN = ['id', 'genre'];
 // adoption carries tags onto it), so the next search re-keys it from the merged
 // sources. Carrying them could leave old keys marked fresh.
 const WALK_OWNED = [
-  'title', 'artist', 'album', 'album_id', 'artist_id', 'year',
+  'title', 'artist', 'album', 'album_id', 'artist_id', 'album_artist_id', 'year',
   'genres', 'duration_sec', 'is_compilation', 'era_untrusted',
   'explicit_status',
   ...SEARCH_KEY_DDL.columns,
+  // The era reason and album artist ride the same verdict: the walk
+  // re-derives all three together, and an old id's pair is what its own walk
+  // said about a file that may have moved.
+  'era_reason', 'album_kind', 'album_artist',
   // The file as Navidrome reports it (walkFileInfo): the new id's own walk
   // writes them, and an old id's path may name a file that moved.
   'file_path', 'file_suffix', 'file_size', 'bit_rate',
@@ -38,13 +46,32 @@ const GROUPS: Array<{ anchor: string; cols: string[] }> = [
   // lastfm_track_tags_at describes lastfm_tags, so the two move together: a
   // stamp carried onto a new row's own artist-only list would falsely mark it done.
   { anchor: 'enriched_at', cols: ['lastfm_tags', 'lastfm_track_tags_at', 'lyric_excerpt', 'enriched_at'] },
-  { anchor: 'moods', cols: ['moods', 'energy', 'source', 'confidence', 'tagger_version', 'prompt_hash', 'model', 'tagged_at'] },
+  // The Discogs answer is one record: list, source and stamp move together.
+  { anchor: 'discogs_tags_at', cols: ['discogs_tags', 'discogs_ref', 'discogs_tags_at', 'discogs_via', 'discogs_due'] },
+  // untaggable_key (#2283) is the tagger's answer for an untagged row, so it
+  // moves with the tags: a rotated id keeps its metadata and is not re-asked.
+  // tagged_measured (#2281) is the stamp on the tags themselves.
+  {
+    anchor: 'moods',
+    cols: ['moods', 'energy', 'source', 'confidence', 'tagger_version', 'prompt_hash', 'model', 'tagged_at',
+      'untaggable_key', 'tagged_measured'],
+  },
   {
     anchor: 'analysis_version',
-    cols: ['bpm', 'musical_key', 'intro_ms', 'analysis_confidence', 'analysis_version', 'loudness_lufs',
-      'peak_db', 'structure_json', 'pace_json', 'beats_json', 'bars_json', 'key_ranges_json',
-      'lead_silence_ms', 'analyze_error', 'analyze_failed_at', 'analyze_fail_count'],
+    cols: ['bpm', 'head_bpm', 'track_bpm', 'track_bpm_estimate', 'musical_key', 'intro_ms', 'analysis_confidence', 'analysis_version', 'loudness_lufs',
+      'peak_db', 'structure_json', 'pace_json', 'beats_json', 'bars_json', 'grid_provenance_json', 'key_ranges_json',
+      'lead_silence_ms', 'analyze_error', 'analyze_failed_at', 'analyze_fail_count',
+      // loudness_lufs/peak_db mean whatever loudness_version says, so the
+      // stamp and the whole-file figures measured with it travel together.
+      ...WHOLE_FILE_LOUDNESS_EXTRAS],
   },
+  // The whole-file edges facet: one measurement, carried as a set.
+  { anchor: 'decoded_duration_ms', cols: ['edge_lead_ms', 'edge_tail_ms', 'decoded_duration_ms'] },
+  // Which window the outro was measured on: it follows the outro it describes
+  // (outro_json itself is carried new ?? old, so this takes the same side).
+  { anchor: 'outro_json', cols: ['tail_version'] },
+  // An unused count (schema.ts), kept on the side its stamp comes from.
+  { anchor: 'stems_at', cols: ['stems_tail_misses'] },
   { anchor: 'audio_moods', cols: ['audio_moods', 'audio_mood_scores_json'] },
   { anchor: 'audio_descriptors', cols: ['audio_descriptors', 'audio_descriptor_scores_json'] },
   { anchor: 'map_x', cols: ['map_x', 'map_y'] },
@@ -52,13 +79,13 @@ const GROUPS: Array<{ anchor: string; cols: string[] }> = [
 
 // Columns whose value can't be decided by "is it null" alone. Each is handled
 // explicitly in mergeRow(); listed here so columnPlan() can account for them.
-const SPECIAL = ['original_year', 'original_year_source', 'text_vector_dirty', 'text_vector_sound'];
+const SPECIAL = ['original_year', 'original_year_source', 'era_forced_from', 'text_vector_dirty', 'text_vector_sound', 'transition_refresh_due'];
 
 // Default carried values to new ?? old. This list documents an explicit choice for columnPlan;
 // unlisted carried columns use the same behavior.
 const COALESCE_COLS = [
-  'original_year_checked_at', 'vocal_ranges_json', 'outro_json', 'stems_at',
-  'tail_silence_ms', 'tail_start_ms',
+  'original_year_checked_at', 'vocal_ranges_json', 'outro_json', 'tail_bpm', 'stems_at',
+  'tail_silence_ms', 'tail_start_ms', 'language_primary', 'languages',
 ];
 
 type Row = Record<string, unknown>;
@@ -134,14 +161,18 @@ function mergeRow(plan: ColumnPlan, oldRow: Row, newRow: Row, movedTextVector: b
   }
   for (const c of plan.coalesced) merged[c] = newRow[c] ?? oldRow[c];
 
-  // Mirror upsertTrackMeta's precedence: a per-track 'musicbrainz' or 'manual'
-  // resolution on the old row outranks the walk-time album-tag year the new
-  // row just got. 'manual' is the operator reading the sleeve (#1418) and
-  // outranks both, so it must not be dropped here either.
-  const resolved = oldRow.original_year_source === 'musicbrainz' || oldRow.original_year_source === 'manual';
+  // Mirror upsertTrackMeta's precedence: a per-track looked-up ('musicbrainz',
+  // 'discogs') or 'manual' resolution on the old row outranks the walk-time
+  // album-tag year the new row just got. 'manual' is the operator reading the
+  // sleeve (#1418), so it must not be dropped here either. One list for both
+  // (original-year-policy.KEPT_YEAR_SOURCES).
+  const resolved = yearSourceKept(oldRow.original_year_source as string | null);
   const oldWins = resolved || newRow.original_year == null;
   merged.original_year = oldWins ? oldRow.original_year : newRow.original_year;
   merged.original_year_source = oldWins ? oldRow.original_year_source : newRow.original_year_source;
+  // An album decision's record (era_forced_from, tracks.setDecisionOriginalYear)
+  // describes the year beside it, so it goes wherever that year goes.
+  merged.era_forced_from = oldWins ? (oldRow.era_forced_from ?? null) : (newRow.era_forced_from ?? null);
 
   // text_vector_dirty is NOT NULL DEFAULT 0, so the null-anchor and COALESCE
   // rules both read a fresh row's 0 as a real answer and would drop the marker.
@@ -152,7 +183,25 @@ function mergeRow(plan: ColumnPlan, oldRow: Row, newRow: Row, movedTextVector: b
   // The Sound: words the vector was built from describe the vector too (#2236).
   merged.text_vector_sound = movedTextVector ? (oldRow.text_vector_sound ?? null) : (newRow.text_vector_sound ?? null);
 
+  // A pending transition refresh follows the track across an ID rotation. A
+  // replacement discovered by the walk may also need refresh, so retain either marker.
+  merged.transition_refresh_due = Number(
+    oldRow.transition_refresh_due === 1 || newRow.transition_refresh_due === 1,
+  );
+
   return merged;
+}
+
+// An upgrade's undo record names its track: in the review it would put back, in
+// a Hybrid increase's own key, and in the earlier record that increase replaced.
+function undoRecordFor(json: string | null | undefined, id: string, stamp: string): string | null {
+  if (!json) return null;
+  let prior;
+  try { prior = JSON.parse(json); } catch { return json; }
+  if (prior?.review) Object.assign(prior.review, { track_id: id, stamp });
+  if (prior?.key) prior.key.trackId = id;
+  if (prior?.previous?.prior) prior.previous.prior = undoRecordFor(prior.previous.prior, id, stamp);
+  return JSON.stringify(prior);
 }
 
 export interface AdoptionResult {
@@ -160,7 +209,14 @@ export interface AdoptionResult {
   map: Map<string, string>;
 }
 
-export function adoptRotatedIds(liveIds: ReadonlySet<string>): AdoptionResult {
+// `matchByMetadata` is set only for the first complete walk after a music-source
+// switch (#692, music/source-switch.ts): orphans the canonical-id rule cannot
+// place are then matched to live rows by artist/title/album/duration. Off, the
+// adoption is exactly the Navidrome id-rotation path it always was.
+export function adoptRotatedIds(
+  liveIds: ReadonlySet<string>,
+  { matchByMetadata = false }: { matchByMetadata?: boolean } = {},
+): AdoptionResult {
   const d = requireDb();
   const all = (d.prepare('SELECT id FROM tracks').all() as Array<{ id: string }>).map((r) => r.id);
   const pairs: Array<[string, string]> = [];
@@ -173,6 +229,14 @@ export function adoptRotatedIds(liveIds: ReadonlySet<string>): AdoptionResult {
     if (neu === old || !liveIds.has(neu) || claimed.has(neu)) continue;
     claimed.add(neu);
     pairs.push([old, neu]);
+  }
+  if (matchByMetadata) {
+    const paired = new Set(pairs.map(([old]) => old));
+    const rows = d.prepare('SELECT id, title, artist, album, duration_sec FROM tracks').all() as TrackIdentityRow[];
+    const orphans = rows.filter((r) => !liveIds.has(r.id) && !paired.has(r.id));
+    // Only rows the walk just confirmed can receive data.
+    const live = rows.filter((r) => liveIds.has(r.id));
+    pairs.push(...matchByMetadata_(orphans, live, claimed));
   }
   if (pairs.length === 0) return { adopted: 0, map: new Map() };
 
@@ -198,6 +262,19 @@ export function adoptRotatedIds(liveIds: ReadonlySet<string>): AdoptionResult {
   const getAudioVec = d.prepare('SELECT embedding FROM track_audio_vectors WHERE id = ?');
   const putAudioVec = d.prepare('INSERT INTO track_audio_vectors (id, embedding) VALUES (?, ?)');
   const delAudioVec = d.prepare('DELETE FROM track_audio_vectors WHERE id = ?');
+  // Only carry evidence that still describes the old recording. The new
+  // row owns its own rowid, file metadata and any existing decision.
+  const stamp = d.prepare(`SELECT ${BPM_STAMP_SQL} FROM tracks t WHERE t.id = ?`).pluck();
+  const decided = d.prepare('SELECT 1 FROM bpm_review WHERE track_id=? AND stamp=? AND chosen_bpm IS NOT NULL');
+  const moveReview = d.prepare('UPDATE OR IGNORE bpm_review SET track_id=?, stamp=? WHERE track_id=? AND stamp=?');
+  const moveEvidence = d.prepare('UPDATE OR IGNORE bpm_listening_evidence SET track_id=?, stamp=? WHERE track_id=? AND stamp=?');
+  const upgradePrior = d.prepare('SELECT prior FROM bpm_upgrade WHERE track_id=? AND stamp=?').pluck();
+  const moveUpgrade = d.prepare('UPDATE OR IGNORE bpm_upgrade SET track_id=?, stamp=?, prior=? WHERE track_id=? AND stamp=?');
+  const dropUpgrade = d.prepare('DELETE FROM bpm_upgrade WHERE track_id=?');
+  // Undoing a Hybrid increase needs the observation it was saved from. The
+  // table's build is not fatal at open, so it can be absent here.
+  const moveHybrid = d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hybrid_observations'").get()
+    ? d.prepare('UPDATE OR IGNORE hybrid_observations SET track_id=? WHERE track_id=?') : null;
   const movePlays = d.prepare('UPDATE plays SET track_id = ? WHERE track_id = ?');
   // The operator's lyric timing fix follows the track. The new id's own row
   // wins when it already has one (the `new ?? old` rule the columns follow).
@@ -207,6 +284,17 @@ export function adoptRotatedIds(liveIds: ReadonlySet<string>): AdoptionResult {
   // not cost a second lookup.
   const moveExternalLyrics = d.prepare('UPDATE OR IGNORE lyrics_external SET track_id = ? WHERE track_id = ?');
   const dropExternalLyrics = d.prepare('DELETE FROM lyrics_external WHERE track_id = ?');
+  const moveBeatGrid = d.prepare('UPDATE OR IGNORE whole_track_beat_grids SET track_id = ? WHERE track_id = ?');
+  const dropBeatGrid = d.prepare('DELETE FROM whole_track_beat_grids WHERE track_id = ?');
+  // A grid's Stem Beats cues follow it. The cue table declares ON UPDATE /
+  // ON DELETE CASCADE, which fires on this connection (better-sqlite3 turns
+  // foreign_keys on) but not on one with it off, so the moves and deletes are
+  // also written out and are no-ops after a cascade. Absent until an open
+  // could create the table (schema.ts ensureStemBeatsCues).
+  const cueTable = stemBeatsCuesReady(d);
+  const hasGrid = d.prepare('SELECT 1 FROM whole_track_beat_grids WHERE track_id = ?');
+  const moveCues = cueTable ? d.prepare('UPDATE OR IGNORE stem_beats_cues SET track_id = ? WHERE track_id = ?') : null;
+  const dropCues = cueTable ? d.prepare('DELETE FROM stem_beats_cues WHERE track_id = ?') : null;
   const delTrack = d.prepare('DELETE FROM tracks WHERE id = ?');
   const journal = d.prepare('INSERT OR REPLACE INTO id_rotation_journal (old_id, new_id) VALUES (?, ?)');
 
@@ -245,13 +333,36 @@ export function adoptRotatedIds(liveIds: ReadonlySet<string>): AdoptionResult {
       }
 
       const merged = mergeRow(plan, oldRow, newRow, movedTextVector);
+      const oldStamp = stamp.get(old);
+      const newStamp = stamp.get(neu);
+      if (decided.get(neu, newStamp) || decided.get(old, oldStamp)) {
+        const chosen = decided.get(neu, newStamp) ? newRow : oldRow;
+        for (const key of ['bpm', 'track_bpm', 'track_bpm_estimate', 'head_bpm', 'tail_bpm']) merged[key] = chosen[key];
+      }
       carry.run(...cols.map((c) => merged[c] ?? null), neu);
 
+      moveReview.run(neu, newStamp, old, oldStamp);
+      moveEvidence.run(neu, newStamp, old, oldStamp);
+      moveUpgrade.run(neu, newStamp, undoRecordFor(upgradePrior.get(old, oldStamp) as string | null | undefined, neu, newStamp as string), old, oldStamp);
+      moveHybrid?.run(neu, old);
+      dropUpgrade.run(old);
       movePlays.run(neu, old);
       moveLyricOffset.run(neu, old);
       dropLyricOffset.run(old);
       moveExternalLyrics.run(neu, old);
       dropExternalLyrics.run(old);
+      // A grid carried with an adopted ID still needs a complete source match.
+      // A cue row under an id with no grid is stale; cleared first so the
+      // grid's cues can take its place (a cascade would otherwise collide).
+      if (!hasGrid.get(neu)) dropCues?.run(neu);
+      const gridMoved = moveBeatGrid.run(neu, old).changes > 0;
+      // The cues go where the grid went (a cascade already moved them).
+      if (gridMoved) moveCues?.run(neu, old);
+      // If the new ID already had a grid, it wins; don't leave the old one
+      // orphaned when the old track row is removed. Its cues described the
+      // losing grid and go with it.
+      dropBeatGrid.run(old);
+      dropCues?.run(old);
       journal.run(old, neu);
       delTrack.run(old);
       // Facet rows follow the merged columns: carry the old id's rows where the

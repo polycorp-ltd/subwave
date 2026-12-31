@@ -35,21 +35,23 @@ update`, in that order ([why](../docs/updating.md#update)).
 | Command | What it does |
 | --- | --- |
 | `subwave` | interactive menu (Esc goes back, Ctrl-C exits) |
-| `init` | scaffold a fresh install: compose files, `.env`, recorded home |
+| `init` | scaffold a fresh install: compose files, `.env`, recorded home (re-running keeps existing `.env` settings). A flag such as `--mode` or `--admin-user` answers its own prompt; `--home` pre-fills the directory |
 | `setup` | configuration wizard — Navidrome, LLM, timezone, jingles |
-| `start [dev\|prod\|prod-byo]` | `docker compose up -d`; dev also starts the web dev server |
-| `stop` | `docker compose down`; dev also kills the web dev server |
-| `restart [svc]` | rebuild or restart one service, per the policy below |
+| `start [dev\|prod\|prod-byo]` | `docker compose up -d`; dev also starts the web dev server. Exits non-zero when the stack didn't come up |
+| `stop` | `docker compose down`; dev also kills the web dev server. Asks first; `--yes` skips the question, for scripts |
+| `restart [svc\|all]` | rebuild, recreate or restart one service, per the policy below, or recreate them all; `--build` forces a rebuild on a clone |
 | `logs [svc\|all]` | tail compose logs |
-| `status` | glance-able stack + now-playing snapshot |
-| `doctor` | full diagnostic sweep — host, compose, controller, Icecast, state, logs |
-| `update` | pull new images and recreate what changed |
+| `status` | glance-able stack + now-playing snapshot; `--json` prints one object for scripts and desktop widgets, and answers even with nothing installed (`installed` is true only when the home has a `.env`) |
+| `doctor` | full diagnostic sweep — host, compose, controller, Icecast, state, logs, and how much old SubWave images take |
+| `update` | pull new images and recreate what changed; exits non-zero if any step fails. Leaves a `SUBWAVE_VERSION` pin newer than this CLI alone. Once it lands, a clone removes its own replaced builds; `--prune` (or `SUBWAVE_PRUNE_ON_UPDATE=1` in `.env`) also removes SubWave releases older than the one before the running release ([Old images](../docs/updating.md#old-images)) |
 | `sync` | refresh compose files that have fallen behind this binary (`--check` to dry-run) |
+| `source list` / `add <src>` / `remove <name>` | music-source plugins: list them with the router's load errors; install one from a folder, git URL, GitHub folder link or archive URL (shown, confirmed, copied in as root, rescanned, rolled back if the router refuses it); remove one that isn't selected |
 | `listen` / `admin` | open the player or admin console in a browser |
-| `self-update` | replace this binary with the latest release |
-| `uninstall` | tear down and remove the install |
+| `tunnel` / `tunnel start` / `stop` / `status` | put a home-hosted `prod` station on the public internet through a Cloudflare Tunnel: `--quick` for a temporary `trycloudflare.com` address, or `--token` + `--url` for your own domain (saved in `.env` once it connects). It joins a network it shares only with Caddy (`sub-wave-tunnel-net`), so each listener keeps their own address, and it depends on no other container: it survives a Caddy restart and comes back by itself after a reboot. A tunnel from an older CLI keeps working as it was (`start`, `restart` and `update` still reattach one in Caddy's namespace when Caddy is recreated), and `status`/`doctor` say how to move it, and flag one cut off from Caddy or one docker failed to start. `subwave stop` closes a quick tunnel and pauses a named one, and `start` resumes it. `stop --forget` also removes the saved token |
+| `self-update` | replace this binary with the latest release; exits non-zero if the installer couldn't be fetched or failed |
+| `uninstall` | tear down and remove the install; `--images` also removes every SubWave image no container uses, older releases included |
 
-`subwave --help` has the full flag list. `--home <path>` overrides the install
+`subwave --help` has the full flag list, and `--help` after any command prints it too, without running the command. `--home <path>` overrides the install
 location for a single invocation.
 
 `init` takes `--yes` for a fully non-interactive scaffold, which is what the
@@ -83,13 +85,16 @@ Run from source with `tsx`; there is no build step for development:
 npm install
 npx tsx src/cli.ts status
 npm run typecheck        # tsc --noEmit
+npm test                 # scripts/*.test.ts
 ```
 
-There are no unit tests, and CI does not typecheck this package — `lint.yml`
-covers `controller/`, `web/` and `mcp-subwave/` only. Run `npm run typecheck`
+`scripts/commands.test.ts` runs the CLI itself against a fake `docker` and a
+scratch HOME. Set `SUBWAVE_TEST_BIN` to a compiled binary to run the same checks
+on it. CI runs neither these nor the typecheck for this package, so run both
 yourself before pushing. Two CI jobs do look at `cli/`: the embedded-asset check
 below, and `cli-smoke.yml`, which compiles the binary on a pull request and runs
-`scripts/smoke-update-pin.sh` against it.
+`scripts/smoke-update-pin.sh`, `scripts/smoke-update-exit.sh` and
+`scripts/smoke-tty-prompt.sh` against it.
 
 ### Embedded assets
 
@@ -114,14 +119,21 @@ hence `sync`, and the drift warnings in `update` and `doctor` that point at it.
 
 `init` writes `SUBWAVE_VERSION=<this CLI's release>` into the install's `.env`,
 so images track the binary rather than floating on `:latest` and drifting ahead
-of the frozen compose files it carries. `update` moves that pin forward. A dev
-build has no published tag and stays on `:latest`.
+of the frozen compose files it carries. `update` moves that pin forward, never
+back: `library.db` only migrates forward, so an old binary leaves a newer pin
+alone and says to run `self-update`. A dev build has no published tag and stays
+on `:latest`.
 
-A compiled binary loads the working directory's `.env` into `process.env` at
-boot, which a `tsx` run doesn't, and compose prefers the environment over `.env`.
-So `update` has to move the pin in `process.env` as well as in the file, or a run
-from the install directory hands `pull` and `up` the old version (#2196). Only a
-compiled binary can show this, so that's what the regression check runs against:
+By default a Bun-compiled binary loads the working directory's `.env` (and
+`bunfig.toml`) at boot, which a `tsx` run doesn't. Compose prefers the
+environment over `.env`, so that let another project's `.env` override the
+install's pin and ports, and handed compose a stale copy of the install's own
+`.env` (#2196, #2203). The binaries are built with `--no-compile-autoload-dotenv`
+and `--no-compile-autoload-bunfig`, so the CLI never reads the working
+directory's `.env`. It reads the install's `.env` explicitly, with a shell export
+still winning, as in compose. Only a build can show whether the flags took, so
+the regression check runs against a compiled binary, in `cli-smoke.yml` on a pull
+request and on the linux-x64 release build in `publish-cli.yml`:
 
 ```bash
 npm run build:linux-x64
@@ -140,8 +152,11 @@ exactly the `curl … | sh` path. A prompt renders and then hangs un-killably.
 
 Three things guard against it, and they work together:
 
-- `src/tty.ts` opens `/dev/tty` directly and hands it to Clack as the prompt's
-  `input`, sidestepping `process.stdin`.
+- On macOS, `src/tty.ts` opens `/dev/tty` directly and hands it to Clack as the
+  prompt's `input`, sidestepping `process.stdin`. Linux doesn't have the bug and
+  keeps `process.stdin`: Bun's `/dev/tty` stream reads with `pread`, which a Linux
+  tty rejects with `ESPIPE: invalid seek` ([#2262](https://github.com/perminder-klair/subwave/issues/2262)).
+  `scripts/smoke-tty-prompt.sh` checks a Linux binary's prompts under a pty.
 - `scripts/patch-clack.mjs` runs at build time, because `@clack/prompts`'
   high-level wrappers don't forward that `input` option. Every build path must
   run it; `scripts/check-clack-patch.mjs` checks the compiled binary.
@@ -154,11 +169,21 @@ for nothing. Keep it that way.
 ### Restart policy
 
 `restart` encodes the rebuild-vs-restart split from the root
-[`CLAUDE.md`](../CLAUDE.md): the controller COPYs its source at build time, so a
-plain restart reruns the same code and it always needs a rebuild; broadcast
-bind-mounts `radio.liq` in dev but bakes it in prod. On a standalone install
-there is nothing to build from, so a wanted rebuild degrades to
-`up -d --force-recreate` — which bounces the container and re-reads `.env`.
+[`CLAUDE.md`](../CLAUDE.md); `src/restart-policy.ts` holds the table:
+
+- **Prod, clone:** `controller`, `broadcast`, `web`, `router` and `caddy` are
+  rebuilt, since their images COPY this repo's source and a plain restart reruns
+  the old code. `analyzer` and `tts-heavy` are only recreated, because building
+  one is a multi-GB torch install: ask for it with `--build`.
+- **Prod, standalone:** there is nothing to build from, so every service is
+  recreated.
+- **Dev:** the source is bind-mounted, so nothing is rebuilt without `--build`.
+  `controller` is recreated and the rest are restarted.
+
+Recreating (`up -d --force-recreate`) is what re-reads `.env`; a plain restart
+never does. One service is recreated with `--no-deps`, so restarting `web` can't
+rebuild or bounce the mixer it depends on. `restart all` recreates every
+container on the images already there; on a clone, `--build` rebuilds them first.
 
 ### Building binaries
 
@@ -177,6 +202,17 @@ local build carries current assets and the Clack patch, then runs
 binary. The check fails the build if a binary doesn't forward `input` at the
 prompt sites (#2202). Any new build path must do both.
 
+Building needs Bun >= 1.3.3, the first release with the
+`--no-compile-autoload-dotenv` and `--no-compile-autoload-bunfig` flags the build
+scripts pass. An older Bun doesn't reject them: it ignores them and compiles a
+binary that loads the working directory's `.env`, with no error. So
+`scripts/check-bun-version.mjs` fails the build on an older Bun first: `prebuild`
+runs it for every `build:*` target, and both workflows run it before their own
+`bun build`. CI pins Bun 1.3.3 in `publish-cli.yml`
+and `cli-smoke.yml`, and the two pins move together. Run all three smoke scripts
+on a new Bun before bumping the pin: a Bun 1.4.4 Linux binary cancels `init`'s
+first text prompt on Enter, which only `scripts/smoke-tty-prompt.sh` catches.
+
 ### Layout
 
 ```
@@ -188,8 +224,12 @@ src/
   docker.ts         docker compose wrappers
   api.ts            controller HTTP client (admin auth from .env)
   doctor.ts         diagnostics as pure data; commands/doctor.ts renders it
+  tunnel.ts         the Cloudflare tunnel container
+  sources.ts        music-source plugins, fetched and installed
+  image-cleanup.ts  removes old images; image-prune.ts decides which
   compose-sync.ts   drift detection + re-materialisation
   home.ts           SUBWAVE_HOME resolution
   probes.ts         Navidrome / LLM reachability checks for the wizard
+  version.ts        the release this CLI matches, and the .env pin
   ui.ts, tty.ts     Clack + colour, and the stdin workaround
 ```

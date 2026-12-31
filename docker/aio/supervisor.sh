@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 # SUB/WAVE all-in-one supervisor — runs icecast2 + liquidsoap (the broadcast
-# pair), the controller, the web UI, and Caddy in ONE container
-# (docker/Dockerfile.aio). Everything shares localhost + /var/sub-wave, so the
+# pair), the controller, the music router, the web UI, and Caddy in ONE
+# container (docker/Dockerfile.aio). Everything shares localhost + /var/sub-wave, so the
 # file-based IPC works unchanged; only *_HOST/*_URL overrides repoint loopback.
 #
 # Each service runs in its own restart loop, so a web or controller crash does
 # NOT take the station off the air. The broadcast pair is launched as a unit
 # (mirroring docker/broadcast-entrypoint.sh): if either dies both are bounced.
+#
+# Every pair launch re-runs link_liquidsoap_log (prepare_broadcast_state), not
+# just the boot. The pair relaunches inside a running container (a station
+# switch, Restart mixer), and anything that moved <state>/logs in between left
+# /var/log/liquidsoap dangling: radio.liq opens its log first, so the mixer
+# crash-looped until the container restarted (#2349, a multi-station
+# conversion). docker/broadcast-entrypoint.sh has no twin of this on purpose:
+# compose bind-mounts <state>/logs over /var/log/liquidsoap, the mixer restart
+# restarts the whole container, and dockerd recreates a missing bind source on
+# every start, so there is no link to dangle.
 #
 # Bash (not /bin/sh) for `wait -n`.
 set -u
@@ -17,7 +27,8 @@ RENDERED=/etc/icecast2/icecast.xml
 RADIO_LIQ=/etc/liquidsoap/radio.liq
 
 # Multi-station pointer (kept in lockstep with docker/broadcast-entrypoint.sh).
-# Called at the top of run_broadcast so every mixer relaunch re-resolves.
+# Called by prepare_broadcast_state, at the top of run_broadcast, so every
+# mixer relaunch re-resolves.
 #
 # Both paths are env-overridable so scripts/aio-log-link.test.ts can drive
 # link_liquidsoap_log() against a scratch dir; neither var is set in the image.
@@ -41,16 +52,22 @@ resolve_state_dir() {
 
 log() { echo "[subwave-aio] $*" >&2; }
 
+# The music router's uid (#692), shared with the controller, which hands it
+# state/router/config.json and data/ (setup/music-source.ts). Unlike the
+# compose service, the router here shares the whole container filesystem, so
+# its default must not be 1000: that is the usual owner of the host folder
+# mounted at /var/sub-wave, and an owner of a sticky directory may delete or
+# rename anything in it. A uid no host account uses keeps plugin code to
+# state/router/data. Set ROUTER_UID/ROUTER_GID to override.
+export ROUTER_UID="${ROUTER_UID:-4534}" ROUTER_GID="${ROUTER_GID:-4534}"
+
 # ---------------------------------------------------------------------------
 # Shared state bootstrap — same functions, list and messages as
 # docker/broadcast-entrypoint.sh, which carries the full rationale (#1300 bug
 # 10); scripts/state-bootstrap.test.ts drives both through one table, because
 # them drifting apart is how the bug returns.
 #
-# Nothing here is fatal. This script runs under `set -u` (not -e), so its copy
-# of the old bulk chmod merely printed a raw `chmod:` line naming no cause;
-# the entrypoint's identical block ran under `set -eu` and aborted the
-# container outright.
+# Nothing here is fatal.
 # ---------------------------------------------------------------------------
 state_warn() { log "WARNING $*"; }
 state_log() { log "$*"; }
@@ -806,36 +823,26 @@ resolve_max_clients() {
 #   $3.. = the candidate addresses (may be empty — a DNS lookup that resolved
 #          nothing is the documented first-cold-boot case).
 #
-# Besides the fragment this writes $STATE_DIR/trusted-proxies.json — the count,
-# the addresses, the source that produced them and anything dropped. Until
-# #1613 the operator's only signal was one stderr line in this container,
-# three layers away from the admin table showing one repeated private address,
-# so the setting that fixes it was undiscoverable from where the symptom shows.
-# The marker is rewritten on EVERY render, so it describes the config icecast is
-# running unless that write failed, which leaves the last render's marker in
-# place and is never fatal — same rule as the state bootstrap above.
+# It also writes $STATE_DIR/trusted-proxies.json (count, addresses, source,
+# dropped) so admin can explain what icecast trusted (#1613). Rewritten on EVERY
+# render, so it describes the config icecast is running unless that write
+# failed, which leaves the last render's marker in place and is never fatal,
+# same rule as the state bootstrap above.
 #
 # docker/broadcast-entrypoint.sh carries the same function and the same messages;
 # scripts/trusted-proxies.test.ts drives both from one table.
 
-# A dropped entry is operator input on its way into JSON, so it is reduced to a
-# safe token first: address / CIDR / hostname characters only, length capped. A
-# quote or backslash here would produce a marker the controller cannot parse,
-# which is the one failure that would take the hint down along with the config
-# it exists to explain.
+# A dropped entry is operator input on its way into JSON, so reduce it to a safe
+# token first: address / CIDR / hostname characters only, length capped. A quote
+# or backslash would produce a marker the controller cannot parse.
 trusted_proxy_token() {
 	printf '%s' "$1" | tr -cd '0-9A-Za-z.:/_-' | cut -c1-48
 }
 
-# True when $1 has the SHAPE of an address icecast can match. A character class
-# is not enough and that is measured: `''|*[!0-9a-fA-F.:]*` — the test both
-# copies carried — accepts every hex-only word, so `cafe`, `beef`, `ace`, `ff`
-# and a bare `a` were written into icecast.xml while `caddy` and `localhost`
-# were dropped. Each one is an <x-forwarded-for> entry that no peer can ever
-# equal, so it changed nothing on air; what makes it worth fixing is the count
-# now in front of the operator, which would report three proxies trusted when
-# one of them cannot match. A hint that lies is worse than the silence it
-# replaced.
+# True when $1 has the SHAPE of an address icecast can match. A bare character
+# class (`''|*[!0-9a-fA-F.:]*`) is NOT enough: it accepts every hex-only word,
+# so `cafe`, `beef`, `ff` and a bare `a` pass while `caddy` is dropped, and the
+# operator-facing count then claims proxies that can never match.
 #
 # Shape only, deliberately: whether the address is the RIGHT one is the
 # operator's to know, and this must keep dropping rather than repairing.
@@ -889,12 +896,9 @@ render_trusted_proxies() {
 	shift 2
 	local ip names="" kept="" dropped="" count=0
 	: > "$xml" 2>/dev/null || true
-	# Candidates arrive already word-split, so an operator who wrote prose
-	# ("not a host") sees each WORD dropped separately rather than the phrase.
-	# Left alone on purpose: the list has always been space-separated — it is
-	# how the DNS path returns several addresses for one name, and how
-	# ICECAST_TRUSTED_PROXY_IPS="1.2.3.4 5.6.7.8" has always been accepted —
-	# and every one of those words is genuinely something that was not used.
+	# Candidates arrive already word-split, so prose is dropped word by word.
+	# Left alone: the list has always been space-separated
+	# (ICECAST_TRUSTED_PROXY_IPS="1.2.3.4 5.6.7.8" is accepted).
 	for ip in "$@"; do
 		if ! trusted_proxy_valid "$ip"; then
 			state_warn "ignoring malformed trusted proxy '$ip' — icecast matches an exact IP, so a CIDR, a hostname or anything else that is not an address never matches"
@@ -916,7 +920,6 @@ render_trusted_proxies() {
 }
 
 render_icecast() {
-	# Concurrent-listener ceiling — see resolve_max_clients above.
 	local MAX_CLIENTS_LINE
 	MAX_CLIENTS_LINE="$(resolve_max_clients)"
 	ICECAST_MAX_CLIENTS="${MAX_CLIENTS_LINE%% *}"
@@ -935,10 +938,7 @@ render_icecast() {
 		log "listener auth ON — mounts require credentials via $AUTH_URL"
 	fi
 
-	# One <mount> block per stream mount, each burst sized for its own bitrate
-	# (the global <limits> value only fits MP3), and the bitrates handed to
-	# liquidsoap — see render_stream_mounts above. Its globals land in these
-	# locals.
+	# render_stream_mounts' globals land in these locals.
 	local STREAM_BITRATE BUFFER_SECONDS OPUS_BITRATE AAC_BITRATE FLAC_BITRATE_EST
 	local ICECAST_BURST_SIZE ICECAST_QUEUE_SIZE
 	local MOUNTS_XML=/etc/icecast2/stream-mounts.xml
@@ -982,8 +982,10 @@ render_icecast() {
 # loop can restart it. Do NOT `exec` — that would replace the loop.
 # ---------------------------------------------------------------------------
 
-# icecast2 + liquidsoap as a unit; returns when either dies.
-run_broadcast() {
+# The state half of every pair launch, split out so
+# scripts/aio-log-link.test.ts can drive the relaunch path without starting
+# icecast or liquidsoap.
+prepare_broadcast_state() {
 	# Re-resolve the active station on every pair launch — this is how a
 	# station switch takes effect in the AIO without a container bounce.
 	resolve_state_dir
@@ -993,6 +995,16 @@ run_broadcast() {
 	# root is passed as the root so a station dir gets 777, not the root's
 	# 1777, exactly as the entrypoint does.
 	bootstrap_state_dirs "$STATE_ROOT" "$STATE_DIR"
+
+	# Re-make <root>/logs and re-point /var/log/liquidsoap at it before
+	# liquidsoap opens radio.log (see the header, #2349). Idempotent: on a
+	# healthy install it re-creates the same link and the probe passes.
+	link_liquidsoap_log
+}
+
+# icecast2 + liquidsoap as a unit; returns when either dies.
+run_broadcast() {
+	prepare_broadcast_state
 
 	render_icecast
 	log "starting icecast2"
@@ -1036,8 +1048,29 @@ run_controller() {
 	       SOUNDS_DIR=/sounds \
 	       LIQUIDSOAP_HOST=127.0.0.1 \
 	       ICECAST_STATUS_URL=http://127.0.0.1:7702/status-json.xsl \
-	       ICECAST_ADMIN_URL=http://127.0.0.1:7702/admin/listclients
+	       ICECAST_ADMIN_URL=http://127.0.0.1:7702/admin/listclients \
+	       MUSIC_ROUTER_URL="${MUSIC_ROUTER_URL:-http://127.0.0.1:4534}"
 	node_modules/.bin/tsx src/server.ts
+}
+
+# Music router (#692) — music sources beyond Navidrome. Idle until Admin → Music source
+# selects it. Loopback only: the controller, Liquidsoap and the
+# local analyzer are all in this container. Unlike the compose service it
+# shares the container's whole filesystem, so plugin code (third-party) must
+# not run as root beside secrets.env: it runs as ROUTER_UID:ROUTER_GID with no
+# groups, no capabilities and no way to regain them — the compose service's
+# `user:` + cap_drop + no-new-privileges. The controller (root) hands that uid
+# config.json and data/ (setup/music-source.ts handRouterState).
+run_router() {
+	cd /router || return 1
+	export NODE_ENV=production \
+	       PORT=4534 \
+	       ROUTER_HOST=127.0.0.1 \
+	       ROUTER_DIR=/var/sub-wave/router \
+	       HOME=/tmp
+	setpriv --reuid="$ROUTER_UID" --regid="$ROUTER_GID" --clear-groups \
+	        --inh-caps=-all --bounding-set=-all --no-new-privs \
+	        node_modules/.bin/tsx src/server.ts
 }
 
 # Web — Next.js listener UI (standalone build).
@@ -1095,6 +1128,7 @@ init_secrets
 trap 'trap "" TERM INT; log "shutting down"; kill -TERM 0 2>/dev/null; wait; sleep 2; exit 0' TERM INT
 
 supervise broadcast  run_broadcast  &
+supervise router     run_router     &
 supervise controller run_controller &
 supervise web        run_web        &
 supervise caddy      run_caddy      &

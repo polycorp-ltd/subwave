@@ -52,7 +52,7 @@ TITLE = ".lib-title"
 MOOD_CHIP = ".lib-chip"
 ACTIVE_CHIP = ".lib-active-chip"
 BLOCK_BTN = '[title="Never play this on air"]'
-EDIT_BTN = '[title="Edit moods manually"]'
+EDIT_BTN = '[title="Edit infos manually"]'
 HEART_OFF = '[title="Heart this track"]'
 HEART_ON = '[title="Remove your heart"]'
 BLOCKED_BADGE = ".lib-btag"
@@ -119,8 +119,7 @@ def new_page(pw):
     # Desktop viewport: the row action buttons are sm:-and-up; below that they
     # collapse into an overflow menu and every [title=…] lookup misses.
     ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-    # Pre-seed the admin token: the sign-in form's delayed /admin/dash push
-    # races Playwright in dev mode.
+    # Pre-seed the admin token, so no check has to go through the sign-in form.
     ctx.add_init_script(
         f"try {{ localStorage.setItem('subwave_admin_auth', '{AUTH}'); }} catch (e) {{}}"
     )
@@ -145,6 +144,27 @@ def mode_button(page, label):
     return page.locator("[role=radio]").filter(has_text=label).first
 
 
+def recent_albums_envelope(rows, size, offset):
+    """`GET /dj/recent?albums=N&offset=M` built from library rows: rows grouped
+    by album (first-seen order), a page of whole albums, one header each."""
+    albums = {}
+    for r in rows:
+        key = f"{r.get('album') or ''}\u0000{r.get('artist') or ''}"
+        albums.setdefault(key, []).append(r)
+    page_albums = list(albums.items())[offset:offset + size]
+    results, heads = [], []
+    for i, (_key, songs) in enumerate(page_albums):
+        first = songs[0]
+        heads.append({
+            "id": f"album-{offset + i}", "name": first.get("album"),
+            "artist": first.get("artist"), "year": first.get("year"),
+            "addedAt": None, "trackCount": len(songs), "firstTrackId": first["id"],
+        })
+        results.extend(songs)
+    next_offset = offset + size if len(page_albums) == size else None
+    return {"results": results, "albums": heads, "nextOffset": next_offset}
+
+
 def stub_subsonic_library_modes(page):
     """Keep the two Subsonic-backed tabs deterministic on the isolated stack.
 
@@ -160,7 +180,15 @@ def stub_subsonic_library_modes(page):
     def route_subsonic_read(route):
         parsed = urllib.parse.urlparse(route.request.url)
         params = urllib.parse.parse_qs(parsed.query)
-        if parsed.path == "/dj/recent":
+        if parsed.path == "/dj/recent" and "albums" in params:
+            # The album-paged shape Tracks → All asks for: whole albums, a
+            # header per album, the next offset.
+            body = recent_albums_envelope(
+                rows,
+                int(params["albums"][0]),
+                int(params.get("offset", ["0"])[0]),
+            )
+        elif parsed.path == "/dj/recent":
             limit = int(params.get("limit", ["50"])[0])
             body = {"results": rows[:limit]}
         else:

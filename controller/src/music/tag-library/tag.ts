@@ -2,10 +2,12 @@
 
 import * as db from '../library-db.js';
 import { primaryLeg, fallbackLeg, probeLegReachable } from '../../llm/provider.js';
-import { isUnreachable, isQuotaOrAuthError, errReason } from '../../llm/sdk.js';
+import { TAG_CALL_KIND } from '../../schemas/llm-call-models.js';
+import { isUnreachable, isQuotaOrAuthError, isHoldError, errReason } from '../../llm/sdk.js';
 import { tagBatch, tagOne, type TagResult } from '../tagger-core.js';
 import { reportProgress } from '../tagger-progress.js';
 import { logEvent } from './log.js';
+import { tagInputFor, recordTagAnswer } from './tag-input.js';
 
 // One LLM worker the batch loop pulls through. `pin` selects the leg (undefined
 // = normal primary/fallback failover, single-LLM mode); `label` is stamped on
@@ -19,8 +21,12 @@ interface TagState {
   tagged: number;
   callCount: number;
   processed: number;
-  // Tracks that came back null from the LLM; surfaced in the progress channel.
+  // Tracks that came back null from the LLM, or with moods but no energy
+  // (#2488); surfaced in the progress channel.
   errors: number;
+  // Answered with no usable mood (#2283): left untagged and marked, never counted
+  // as tagged. `offVocab` = every mood it named was outside the vocabulary.
+  untaggable: Array<{ id: string; offVocab: boolean }>;
   byLeg: Record<string, number>;
 }
 
@@ -34,6 +40,22 @@ interface TagPhaseInfo {
 // when a pinned leg cannot recover this run, and the caller then requeues the
 // batch. Upserts happen only after the batch resolves, so the requeue is
 // lossless. Other failures salvage per track, so one bad line never sinks 25.
+// Whether a failed call means this consumer's leg is unusable for the rest of
+// the run. A pinned leg that is unreachable or refused drops (#438). A paused
+// leg (llm/sdk isHoldError: refused or failing, no request made) drops pinned
+// or not: every later call would fail the same way at once, so the salvage
+// would turn the whole queue into errors in a second.
+function legUnusable(consumer: TagConsumer, err: unknown): boolean {
+  if (isHoldError(err)) return true;
+  return !!consumer.pin && (isUnreachable(err as any) || isQuotaOrAuthError(err as any));
+}
+
+// A leg refused for quota, credit or its key, by the provider or by a pause
+// that started from such a refusal.
+function refusedLeg(err: any): boolean {
+  return isQuotaOrAuthError(err) || (isHoldError(err) && err.kind === 'refused');
+}
+
 async function processBatch(
   batch: string[],
   consumer: TagConsumer,
@@ -43,13 +65,7 @@ async function processBatch(
 ): Promise<number> {
   const songs = batch.map(id => db.getTrack(id)).filter((t): t is db.TrackRecord => !!t);
   if (songs.length === 0) return 0;
-  const input = songs.map(t => ({
-    title: t.title ?? undefined,
-    artist: t.artist ?? undefined,
-    album: t.album ?? undefined,
-    year: t.year ?? undefined,
-    genres: t.genres,
-  }));
+  const input = songs.map(tagInputFor);
   const opts = consumer.pin ? { leg: consumer.pin } : {};
 
   let results: Array<TagResult | null>;
@@ -57,9 +73,10 @@ async function processBatch(
     results = await tagBatch(input, opts);
     state.callCount += 1;
   } catch (err: any) {
-    // Host down or a quota/auth rejection (#438): rethrow BEFORE the per-track
-    // salvage, or this grinds 25 serial timeouts against a leg that won't answer.
-    if (consumer.pin && (isUnreachable(err) || isQuotaOrAuthError(err))) throw err;
+    // Host down, a quota/auth rejection (#438) or a paused leg: rethrow BEFORE
+    // the per-track salvage, or this grinds 25 serial failures against a leg
+    // that won't answer.
+    if (legUnusable(consumer, err)) throw err;
     // A "batch length mismatch" is an expected degrade, not a failure: some
     // models don't return one entry per input track, so tag individually and log
     // at warning. Genuine batch errors keep the error line.
@@ -83,7 +100,7 @@ async function processBatch(
         state.callCount += 1;
       } catch (oneErr: any) {
         // Leg unusable mid-salvage: bail the batch, nothing is upserted yet.
-        if (consumer.pin && (isUnreachable(oneErr) || isQuotaOrAuthError(oneErr))) throw oneErr;
+        if (legUnusable(consumer, oneErr)) throw oneErr;
         console.error(`[tag] per-track tag failed on ${consumer.label}: ${oneErr.message}`);
         results.push(null);
       }
@@ -91,22 +108,32 @@ async function processBatch(
   }
 
   let tagged = 0;
+  let noEnergy = 0;
   for (let j = 0; j < songs.length; j++) {
     const result = results[j];
     if (!result) {
       state.errors += 1;
       continue;
     }
-    const { moods, energy } = result;
-    db.upsertTrackTags(songs[j].id, {
-      moods,
-      energy,
-      source,
-      confidence: null,
-      promptHash,
-      model: consumer.label,
-    });
+    const outcome = recordTagAnswer(songs[j].id, input[j], result, { source, promptHash, model: consumer.label });
+    if (outcome === 'untaggable') {
+      state.untaggable.push({ id: songs[j].id, offVocab: !!result.offVocab });
+      continue;
+    }
+    if (outcome === 'no-energy') {
+      // Moods but no energy (#2488): nothing written, asked again next run.
+      noEnergy += 1;
+      state.errors += 1;
+      continue;
+    }
     tagged += 1;
+  }
+  if (noEnergy > 0) {
+    logEvent(
+      'warning',
+      `${consumer.label} named moods but no energy for ${noEnergy} of ${songs.length} tracks — ` +
+        'not saved, asked again next run',
+    );
   }
   return tagged;
 }
@@ -132,12 +159,14 @@ async function runConsumer(
       state.tagged += n;
       state.byLeg[consumer.label] = (state.byLeg[consumer.label] || 0) + n;
     } catch (err: any) {
-      // processBatch rethrows only for an unreachable host or a quota/auth
-      // refusal (#438). Name which: logging every drop as "unreachable"
-      // misdirects an operator whose provider credits ran out.
+      // processBatch rethrows only for an unusable leg (legUnusable). Name
+      // why: logging every drop as "unreachable" misdirects an operator whose
+      // provider credits ran out.
       batches.unshift(batch);
       const remaining = onDrop ? onDrop(err) : 0;
-      const reason = isQuotaOrAuthError(err) ? 'quota/credit/auth rejected' : 'host unreachable';
+      const reason = isHoldError(err)
+        ? `paused after ${err.kind === 'refused' ? 'a refusal' : 'repeated failures'}`
+        : isQuotaOrAuthError(err) ? 'quota/credit/auth rejected' : 'host unreachable';
       logEvent(
         'error',
         `LLM leg ${consumer.label} dropped — ${reason}: ${errReason(err)} (${remaining} leg(s) left)`,
@@ -169,11 +198,11 @@ export async function llmTagInBatches(
   source: db.TagSource,
   consumers: TagConsumer[],
   phaseInfo: TagPhaseInfo,
-): Promise<{ tagged: number; callCount: number; byLeg: Record<string, number> }> {
+): Promise<{ tagged: number; untaggable: string[]; callCount: number; byLeg: Record<string, number> }> {
   const batches: string[][] = [];
   for (let i = 0; i < ids.length; i += batchSize) batches.push(ids.slice(i, i + batchSize));
 
-  const state: TagState = { tagged: 0, callCount: 0, processed: 0, errors: 0, byLeg: {} };
+  const state: TagState = { tagged: 0, callCount: 0, processed: 0, errors: 0, untaggable: [], byLeg: {} };
   reportProgress({
     phase: phaseInfo.phase,
     label: 'Tagging with LLM',
@@ -184,15 +213,20 @@ export async function llmTagInBatches(
 
   if (consumers.length <= 1) {
     // No requeue/drop: the unpinned call already fails over internally, so an
-    // error means the batch is genuinely unworkable this run.
+    // error means the batch is genuinely unworkable this run. A paused leg
+    // stops the run instead, leaving the rest for the next one.
     await runConsumer(batches, consumers[0], promptHash, source, ids.length, state, phaseInfo, null);
+    if (batches.length > 0) {
+      const abandoned = batches.reduce((n, b) => n + b.length, 0);
+      logEvent('warning', `LLM paused — ${abandoned} tracks left for next run`);
+    }
   } else {
     let alive = consumers.length;
     let quotaOrAuthDrop = false;
     await Promise.all(
       consumers.map(c =>
         runConsumer(batches, c, promptHash, source, ids.length, state, phaseInfo, (err: any) => {
-          if (isQuotaOrAuthError(err)) quotaOrAuthDrop = true;
+          if (refusedLeg(err)) quotaOrAuthDrop = true;
           return --alive;
         })),
     );
@@ -204,14 +238,42 @@ export async function llmTagInBatches(
       logEvent('warning', `All LLM legs dropped — ${abandoned} tracks left for next run${hint}`);
     }
   }
-  return { tagged: state.tagged, callCount: state.callCount, byLeg: state.byLeg };
+  logUntaggable(state.untaggable);
+  return {
+    tagged: state.tagged,
+    untaggable: state.untaggable.map(u => u.id),
+    callCount: state.callCount,
+    byLeg: state.byLeg,
+  };
+}
+
+// One line per kind, so "the model couldn't tell" reads apart from "it answered
+// outside the vocabulary", which is a vocabulary or model problem.
+function logUntaggable(untaggable: TagState['untaggable']): void {
+  const list = (ids: string[]) => ids.slice(0, 20).join(', ') + (ids.length > 20 ? `, … ${ids.length - 20} more` : '');
+  const cantTell = untaggable.filter(u => !u.offVocab).map(u => u.id);
+  const offVocab = untaggable.filter(u => u.offVocab).map(u => u.id);
+  if (cantTell.length > 0) {
+    logEvent(
+      'info',
+      `${cantTell.length} untaggable (the model couldn't tell; not re-asked until ` +
+        `the vocabulary, the model, their metadata or their measured sound changes): ${list(cantTell)}`,
+    );
+  }
+  if (offVocab.length > 0) {
+    logEvent(
+      'warning',
+      `${offVocab.length} untaggable (every mood was outside the vocabulary; not re-asked until ` +
+        `the vocabulary, the model, their metadata or their measured sound changes): ${list(offVocab)}`,
+    );
+  }
 }
 
 // Dual-LLM mode activates when a fallback is configured, distinct from the
 // primary, and answers a cheap probe; otherwise one failover-capable consumer.
 export async function resolveTagConsumers(): Promise<TagConsumer[]> {
-  const primary = primaryLeg();
-  const fb = fallbackLeg();
+  const primary = primaryLeg(TAG_CALL_KIND);
+  const fb = fallbackLeg(TAG_CALL_KIND);
   if (!fb) return [{ label: primary.label }];
 
   const sameHost =

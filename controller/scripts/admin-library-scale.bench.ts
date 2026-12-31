@@ -12,6 +12,7 @@
 // code under test cannot leak into the next comparison. One process start to
 // finish: the seed runs in-process and a cached seed is only ever copied.
 import { createTempDir } from './test-utils/temp-dir.js';
+import { claimLibraryCreation } from '../src/music/library-db/creator.js';
 import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -124,6 +125,8 @@ async function seed(dir: string) {
 // One process, no children: the seed lands in workDir directly, and a cached
 // seed is only ever a file copy in either direction.
 process.env.STATE_DIR = workDir;
+// Seeds a scratch library in its own temp dir (music/library-db/creator.ts).
+claimLibraryCreation('bench: scratch library');
 // The coverage route's backend probe has nowhere to go here; fail it fast.
 process.env.ANALYZE_URL ||= 'http://127.0.0.1:9';
 const cached = seedDir ? join(seedDir, 'library.db') : '';
@@ -209,11 +212,26 @@ library.stats();
 await delay(5_200);
 time('stats() past its TTL, library unchanged (idle /settings poll)', () => library.stats(), 1, { warm: true });
 time('pickStats() cold — pick path', () => db.pickStats());
-time('library.vocalAnalyzedCount — strict vocal show lock', () => library.vocalAnalyzedCount());
 time('observatory: allTaggedSampled(25k)', () => db.allTaggedSampled(25_000, N), 1);
 time('browse: filter default page', () => library.filter({ sort: 'artist', limit: 50, offset: 0 }));
 time('browse: filter page at offset 50%', () => library.filter({ sort: 'artist', limit: 50, offset: Math.floor(N / 2) }));
 time('browse: filter by mood, sorted by bpm', () => library.filter({ moods: ['night'], sort: 'bpm', limit: 50, offset: 0 }));
+// stats.byBpm on /library/browse?byBpm=1 (#2465): the matches once more, then
+// their tempos from idx_tracks_analysed. Each is timed beside the page it rides.
+time('browse: bpm histogram, no filter', () => library.bpmHistogram({}));
+time('browse: bpm histogram by mood', () => library.bpmHistogram({ moods: ['night'] }));
+time('browse: filter by energy', () => library.filter({ energy: 'high', sort: 'artist', limit: 50, offset: 0 }));
+time('browse: bpm histogram by energy', () => library.bpmHistogram({ energy: 'high' }));
+time('browse: filter by year range', () => library.filter({ yearFrom: 1980, yearTo: 1999, sort: 'artist', limit: 50, offset: 0 }));
+time('browse: bpm histogram by year range', () => library.bpmHistogram({ yearFrom: 1980, yearTo: 1999 }));
+time('browse: filter instrumental only', () => library.filter({ vocal: 'instrumental', sort: 'artist', limit: 50, offset: 0 }));
+time('browse: bpm histogram, instrumental only', () => library.bpmHistogram({ vocal: 'instrumental' }));
+{
+  const { compileSearch } = await import('../src/music/search-query.js');
+  const typed = compileSearch('title:1* bpm:[110 TO 140]');
+  time('browse: filter behind a search with a tempo term', () => library.filter({ query: typed.query, sort: 'artist', limit: 50, offset: 0 }));
+  time('browse: bpm histogram behind that search', () => library.bpmHistogram({ query: typed.anyTempo }));
+}
 time('scenes: sceneVocabulary', () => db.sceneVocabulary());
 time('analysis-failures: list 200', () => db.analysisFailures(200));
 // Show-editor genre suggestions (#1976). The one-call walk is what every

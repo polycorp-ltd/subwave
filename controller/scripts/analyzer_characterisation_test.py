@@ -51,8 +51,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SNAPSHOT = os.path.join(HERE, "fixtures", "analyzer-characterisation", "snapshot.json")
 
 # Keep the run lean and deterministic regardless of the caller's environment.
+# ANALYZE_DOWNBEATS too: the snapshot pins today's librosa bar grid, so it must
+# hold inside an image whose operator turned the Beat This grid on.
 for k in ("ANALYZE_AUDIO_EMBEDDING", "ANALYZE_VOCAL_ACTIVITY", "ANALYZE_SECONDS",
-          "ANALYZE_OUTRO_SECONDS", "ANALYZE_SILENCE_DBFS", "ANALYZE_SR", "ANALYZE_MAX_BYTES"):
+          "ANALYZE_OUTRO_SECONDS", "ANALYZE_SILENCE_DBFS", "ANALYZE_SR", "ANALYZE_MAX_BYTES",
+          "ANALYZE_DOWNBEATS"):
     os.environ.pop(k, None)
 
 try:
@@ -124,7 +127,9 @@ def _write(path, x, codec_args):
 
 
 
-HEAD_KEYS = ("bpm", "key", "intro_ms", "confidence", "lead_silence_ms", "sections",
+# track_bpm is the whole-file Track reading: only a
+# complete file of 30-900 s has one, and it rides the head facet.
+HEAD_KEYS = ("bpm", "track_bpm", "key", "intro_ms", "confidence", "lead_silence_ms", "sections",
              "pace_curve", "beats", "bars", "key_ranges")
 LOUDNESS_KEYS = ("loudness_lufs", "peak_db")
 TAIL_KEYS = ("tail_silence_ms", "tail_start_ms", "outro")
@@ -140,6 +145,20 @@ def facet_parity(flat, facets):
     for facet, keys in (("head", HEAD_KEYS), ("loudness", LOUDNESS_KEYS), ("tail", TAIL_KEYS)):
         want = pick(keys)
         cell = facets.get(facet) or {}
+        data = cell.get("data") or {}
+        if facet == "loudness" and cell.get("status") == "ok" and (data.get("loudness_version") or 1) >= 2:
+            # A complete file's loudness is the whole-file measurement (v3),
+            # which the flat response never makes: check its shape, not parity.
+            whole = {"loudness_lufs", "peak_db", "sample_peak_db", "lra_lu", "loudness_version"}
+            # The same pass's short-term curve rides along (whole + both ends).
+            curve = data.get("loudness_curve")
+            curve_ok = isinstance(curve, dict) and isinstance((curve.get("whole") or {}).get("lufs"), list)
+            # And its 25 ms levels (v3), one byte a frame in base64.
+            fine_ok = isinstance((data.get("fine_levels") or {}).get("data"), str)
+            if set(data) != whole | {"loudness_curve", "fine_levels"} or not curve_ok or not fine_ok or \
+                    not all(isinstance(data[k], (int, float)) for k in whole):
+                problems.append(f"whole-file loudness malformed: {data}")
+            continue
         if cell.get("status") == "ok":
             if cell.get("data") != want:
                 problems.append(f"{facet} data differs: {sorted(cell.get('data') or {})} vs {sorted(want)}")

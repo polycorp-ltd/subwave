@@ -14,7 +14,7 @@ const DIALS: { dial: string; low: string; high: string }[] = [
   {
     dial: 'Local Colour',
     low: 'Keeps it universal; skips local references and place-specific colour.',
-    high: 'Leans on the local setting — the town, the weather, the hour — as texture.',
+    high: 'Leans on the local setting — the town, the hour — as texture.',
   },
   {
     dial: 'Warmth',
@@ -37,7 +37,7 @@ const DAYPARTS: { period: string; hours: string }[] = [
 export default function Concepts() {
   return (
     <ManualPage
-      eyebrow="MANUAL · 15"
+      eyebrow="MANUAL · 16"
       title="Concepts, explained."
       intro="Seven things that get asked over and over — not because they're broken, but because the name doesn't tell you what's underneath. What each one is, what changes when you move it, and where the control lives."
       current="/manual/concepts"
@@ -78,14 +78,18 @@ export default function Concepts() {
         </table>
         <p>
           <strong>Local Colour</strong> is the one people ask about. It governs how much
-          the DJ reaches for <em>where and when you are</em> &mdash; your town,
-          today&rsquo;s weather, the hour &mdash; as raw material. Turned up, links open
-          with the drizzle outside. Turned down, the same DJ could be broadcasting from
-          anywhere.
+          the DJ reaches for <em>where and when you are</em> &mdash; your town and
+          the hour &mdash; as raw material. Turned up, a link might open on the late hour
+          or the town. Turned down, the same DJ could be broadcasting from anywhere. It
+          leaves the weather out on purpose: links, idents and handoffs are given no
+          forecast, so a dial that asked for it got invented weather. The weather skill
+          is where the forecast goes on air.
         </p>
         <p className="text-muted">
-          It doesn&rsquo;t add facts: the place, the weather and the clock reach the DJ
-          either way, and the dial only decides whether it leans on them. It can&rsquo;t
+          It doesn&rsquo;t add facts: the place and the clock reach the DJ either way,
+          the weather only the segments given it (the weather skill, or any skill whose{' '}
+          <code className="bs-code-inline">context:</code> lists it), and the dial only
+          decides whether it leans on them. It can&rsquo;t
           invent a second location either &mdash; exactly one place name reaches any
           script, the on-air location under Settings &rarr; Station, and none does once you
           drop <code className="bs-code-inline">{'{location}'}</code> from the DJ prompt
@@ -220,6 +224,14 @@ export default function Concepts() {
           with <strong>strict</strong>{' '}on makes them the show&rsquo;s entire universe, and
           everything off-playlist is dropped before the DJ ever sees it.
         </p>
+        <p>
+          A show can also <strong>close listener requests</strong>{' '}while it is on air
+          (the show editor&rsquo;s <em>Close listener requests</em>), for a live set or an
+          album played start to finish. Every player says so before anyone types, and a
+          request sent anyway is turned away with the same line. A listener request taken
+          before the show starts that would air inside it is dropped before it reaches the
+          mixer, and the booth log says so. What you queue yourself still plays.
+        </p>
         <p className="text-muted">
           If a show pins playlists that no longer resolve &mdash; deleted and recreated in
           Navidrome, so the id moved &mdash; the anchor is ignored and the station says so
@@ -233,47 +245,26 @@ export default function Concepts() {
 
       <section className="bs-section">
         <p className="bs-eyebrow">DISK FOR SEAMS</p>
-        <h2>The stem cache, and what it buys.</h2>
+        <h2>Stem mixes, and what they cost.</h2>
         <p>
-          A stem-blend transition mixes two tracks <em>by instrument</em>{' '}rather than
-          fading two finished mixes together: the outgoing drums duck out under the
-          incoming bass, and the vocals clear before the new vocal enters. Doing that
-          needs the four separated stems &mdash; drums, bass, other, vocals &mdash; for
-          both sides of the seam.
+          New to stems? <em>Library &rarr; Stems</em>{' '}in the admin plays a short demo of what
+          they are, and says whether your station can use them.
         </p>
         <p>
-          Separating them takes far longer than the gap between two songs, so it
-          can&rsquo;t happen at the seam. The analyzer does it during{' '}
-          <Link href="/manual/analysis" className="bs-link">acoustic analysis</Link>{' '}
-          instead, keeping the first forty seconds and the last twenty of each track. A
-          transition is then a fast mix of files already on disk.
+          A stem mix joins two tracks <em>by instrument</em>{' '}rather than fading two finished
+          mixes together: the drums can change songs before the vocals do. The station matches
+          the tempo of each pair, and a pair that doesn&rsquo;t suit a mix gets the normal
+          crossfade. That isn&rsquo;t a fault, just the ordinary behaviour.
         </p>
         <p>
-          Which makes the trade a simple one: <strong>the cost is disk, and only
-          disk</strong>. The separation is paid for during analysis whether you keep the
-          output or not. Budget 13&ndash;25&nbsp;MB per track; the default 15&nbsp;GB
-          budget holds somewhere between six hundred and twelve hundred of them. Once
-          you&rsquo;re over, a sweep evicts the tracks with the least to gain from a
-          blend first &mdash; the ones the station never plays, and the ones whose
-          analysis found no beat grid to align a seam on.
+          The analyzer splits only the parts of a track a mix needs, while the track waits its
+          turn, so <strong>the cost is processing, not disk</strong>. It needs the heavy analyzer,
+          a presenter in DJ mode, and whole-track beat grids, which turning Stem mixes on turns on
+          for you. You can keep the split parts for reuse, within a disk budget.
         </p>
-        <div className="bs-callout">
-          <div className="bs-eyebrow">THE PART THAT SURPRISES PEOPLE</div>
-          <p>
-            A blend needs stems on <strong>both</strong>{' '}tracks of a pair. With half your
-            library cached, far fewer than half your seams will blend &mdash; most fall
-            back to a plain crossfade, which isn&rsquo;t a failure, just the ordinary
-            behaviour. So the reason to raise the budget is coverage of <em>pairs</em>,
-            not coverage of tracks. DJ Doc says this outright, with the track count your
-            current budget actually holds.
-          </p>
-        </div>
         <p className="text-muted">
-          Small library? Raise the budget until it covers the lot and let the analysis
-          pass backfill. Tens of thousands of tracks? The budget will always bind, and
-          blends land wherever the cache happens to be warm. Short on disk? Turn the cache
-          off &mdash; every seam becomes a crossfade and nothing else changes. The dial is
-          under Settings &rarr; Transitions.
+          One switch, under Settings &rarr; Stems. Did your station use the older Legacy blends?
+          It has moved over, and the same page can delete the stems it saved for them.
         </p>
       </section>
 
@@ -377,7 +368,8 @@ export default function Concepts() {
           There are two hearts and they aren&rsquo;t the same signal. The{' '}
           <strong>listener heart</strong> on the player is one like per apparent listener
           per <em>airing</em> &mdash; the same song aired again later can be liked again.
-          Listeners have no accounts, so &ldquo;apparent listener&rdquo; is a one-way hash
+          A song that has just ended at the station, and is still playing for you, takes
+          its like too. Listeners have no accounts, so &ldquo;apparent listener&rdquo; is a one-way hash
           of the address; the raw address is never stored and everyone behind one router
           shares a key. It&rsquo;s lightweight de-duplication, not identity. The{' '}
           <strong>operator heart</strong> in the admin library is something else:

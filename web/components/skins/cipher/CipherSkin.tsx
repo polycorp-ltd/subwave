@@ -57,6 +57,7 @@ import { useDynamicStyle } from '@/hooks/useDynamicStyle';
 import { useElapsed } from '@/hooks/useElapsed';
 import { cn } from '@/lib/cn';
 import { fmtTime } from '@/lib/format';
+import { useIsIOS } from '@/lib/hooks';
 import {
   contextLine,
   isPowered,
@@ -71,6 +72,7 @@ import {
 } from '../shared';
 import { CAP_CENTRE, CAP_CENTRE_16 } from '../capCentre';
 import { useDjOnAir, useRequestSlip, useSkinCalm, useTrackLike, type RequestOutcome } from '../sharedHooks';
+import { sayDeviceVolume } from '../useDial';
 import type { SkinProps } from '../types';
 
 type TapeMode = 'offline' | 'compose' | 'sent' | 'talk' | 'music';
@@ -221,6 +223,12 @@ export default function CipherSkin({ contained }: SkinProps) {
 
   const pressKey = (ch: string, hold?: boolean) => {
     if (!live) return;
+    // Requests closed (lib/requestsOpen.ts): the first key shows why on the
+    // tape instead of letting a note be typed that cannot be sent.
+    if (slip.closed) {
+      setSent('');
+      return;
+    }
     if (sent != null && ch !== ' ') {
       setSent(null);
       slip.reset();
@@ -229,11 +237,12 @@ export default function CipherSkin({ contained }: SkinProps) {
   };
   const send = () => {
     const text = plain.trim();
-    if (!live || !text || slip.sending) return;
+    if (!live || !text || slip.sending || slip.closed) return;
     setSent(groups(machine.cipher));
     machine.clear();
     void slip.send(text);
   };
+  const ios = useIsIOS();
   // Stable, so the memoised rotor I re-renders only when the volume moves.
   const setVol = useCallback(
     (x: number) => setVolume(stopToVol(Math.min(VOL_STOPS, Math.max(0, x)))),
@@ -249,7 +258,8 @@ export default function CipherSkin({ contained }: SkinProps) {
   // Event handlers outlive renders (window listeners, memoised keys), so they
   // read the latest closures from here.
   const forHandlers = {
-    pressKey, send, release: machine.release, del: machine.del, clear: machine.clear, setVol, onPower,
+    pressKey, send, release: machine.release, del: machine.del, clear: machine.clear, onPower,
+    setVol: ios ? sayDeviceVolume : setVol,
     phase, vol, store, plain,
   };
   const latest = useRef(forHandlers);
@@ -351,12 +361,12 @@ export default function CipherSkin({ contained }: SkinProps) {
         : mode === 'compose'
           ? `outgoing · to ${djName}`
           : mode === 'sent'
-            ? (slip.sending || !slip.outcome ? 'sending · enciphered' : SENT_EYEBROW[slip.outcome])
+            ? (slip.closed ? 'requests closed' : slip.sending || !slip.outcome ? 'sending · enciphered' : SENT_EYEBROW[slip.outcome])
             : mode === 'talk'
               ? `${djName} · on air`
               : muted
                 ? 'receiving · muted'
-                : `receiving · ${showName || 'on air'}`;
+                : `receiving · ${showName || 'on air'}${slip.closed ? ' · requests closed' : ''}`;
   const eyebrowR = mode === 'compose'
     ? `${plain.length} / ${MSG_MAX}`
     : phase === 'connecting'
@@ -381,11 +391,11 @@ export default function CipherSkin({ contained }: SkinProps) {
     },
     talk: talkText,
     compose: { plain, cipher: groups(machine.cipher) },
-    sent: { line: sentLine, cipher: sent ?? '', outcome: slip.sending ? null : slip.outcome },
+    sent: { line: sentLine, cipher: sent ?? '', outcome: slip.sending ? null : slip.outcome, closed: slip.closed },
   };
 
   const rotorI = (
-    <Rotor name="I · vol" label="Volume" value={vol} max={VOL_STOPS} accent onChange={setVol} />
+    <Rotor name="I · vol" label="Volume" value={vol} max={VOL_STOPS} accent locked={ios ? sayDeviceVolume : null} onChange={setVol} />
   );
   const rotorII = <MachineRotor store={store} which="middle" name="II" label="Rotor II" onTurn={machine.turn} />;
   const rotorIII = <MachineRotor store={store} which="right" name="III" label="Rotor III" onTurn={machine.turn} />;
@@ -472,6 +482,7 @@ export default function CipherSkin({ contained }: SkinProps) {
                     <PowerKey
                       on={tunedIn}
                       gate={phase === 'standby'}
+                      songId={nowPlaying?.subsonic_id ?? null}
                       disabled={offline}
                       label="Power"
                       onPress={onPower}
@@ -682,6 +693,7 @@ export default function CipherSkin({ contained }: SkinProps) {
                           compact
                           on={tunedIn}
                           gate={phase === 'standby'}
+                          songId={nowPlaying?.subsonic_id ?? null}
                           disabled={offline}
                           label="Power"
                           onPress={onPower}
@@ -837,7 +849,7 @@ interface TapeProps {
   compose: { plain: string; cipher: string };
   /** The note on the wire: the booth's line, its cipher groups, and how it
    *  ended (null while it is still sending). */
-  sent: { line: string; cipher: string; outcome: RequestOutcome | null };
+  sent: { line: string; cipher: string; outcome: RequestOutcome | null; closed?: boolean };
 }
 
 /** Title sizes that keep a long name inside the tape: [size, lines]. */
@@ -904,7 +916,7 @@ function Tape({ variant, mode, eyebrow, eyebrowR, keyText, store, song, talk, co
 
       {mode === 'music' && (
         <>
-          <div className={cn(styles.txt, styles.tapeTitle, 'font-display leading-[1.05] font-bold tracking-[-0.01em]', titleFit(Array.from(song.title).length, variant))}>
+          <div className={cn(styles.txt, styles.tapeTitle, 'pb-[0.07em] font-display font-bold tracking-[-0.01em]', titleFit(Array.from(song.title).length, variant), 'leading-[1.1]')}>
             <span className="sr-only">{song.title}</span>
             <span aria-hidden="true">
               <TapeChars store={store} text={song.title} base={0} />
@@ -974,7 +986,7 @@ function Tape({ variant, mode, eyebrow, eyebrowR, keyText, store, song, talk, co
 
       {mode === 'sent' && (
         <>
-          <div className={cn('line-clamp-2 font-display leading-[1.15] font-semibold italic', desk ? 'text-[30px]' : 'text-[16px]')}>
+          <div className={cn('line-clamp-2 pb-[0.07em] font-display leading-[1.15] font-semibold italic', desk ? 'text-[30px]' : 'text-[16px]')}>
             {sent.line}
           </div>
           <div className={cn('font-mono text-vermilion', desk ? 'text-[14px] tracking-[0.12em] break-words' : 'truncate text-[11px] tracking-[0.1em]')}>
@@ -982,7 +994,9 @@ function Tape({ variant, mode, eyebrow, eyebrowR, keyText, store, song, talk, co
           </div>
           {desk && (
             <div className="mt-auto font-mono text-[10px] tracking-[0.16em] text-muted uppercase">
-              {sent.outcome === 'refused' || sent.outcome === 'failed'
+              {sent.closed
+                ? 'requests closed · nothing was sent'
+                : sent.outcome === 'refused' || sent.outcome === 'failed'
                 ? SENT_FOOT[sent.outcome]
                 : <>sent enciphered · {keyText}</>}
             </div>

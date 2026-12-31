@@ -1,9 +1,12 @@
 // Schema migrations, versioned by PRAGMA user_version; run in order on open.
 
 import Database from 'better-sqlite3';
+import { ensureBpmReviewTable } from './bpm-review.js';
+import { ensureHybridObservations } from './hybrid-observations.js';
 import { AUDIO_EMBEDDING_DIM, SQL_TAIL_VOCAL_RANGES, requireDb } from './handle.js';
 import { SEARCH_KEY_DDL, ensureSearchIndex, ensureSearchKeys, fillSearchKeys } from './search-keys.js';
 import { ensureFacetStatus } from './facets.js';
+import { ensureYearReasks } from './year-reasks.js';
 import { ensureGenreInputs, touchGenreInputs } from './genre-inputs.js';
 
 // Returns the dim track_vectors is actually created at (stored dim when
@@ -498,6 +501,7 @@ export async function migrate(embeddingDim: number, reseed = false, adoptStoredD
     d.pragma('user_version = 31');
   }
 
+  const columnsAtOpen = new Set((d.prepare('PRAGMA table_info(tracks)').all() as Array<{ name: string }>).map(c => c.name));
   if (userVersion < 32) markTailSungVectorsOnce(d);
 
   if (userVersion < 33) {
@@ -537,6 +541,82 @@ export async function migrate(embeddingDim: number, reseed = false, adoptStoredD
     addColumnsOnce(d, 36, { tracks: { text_vector_sound: 'TEXT' } });
   }
 
+  if (userVersion < 37) {
+    // Whole-file facets. `loudness_version` says WHICH measurement
+    // loudness_lufs/peak_db hold: NULL = the analysis window's (first
+    // ANALYZE_SECONDS at ANALYZE_SR, sample peak), 2 = integrated loudness and
+    // TRUE peak over the whole file at its native rate, written with the
+    // whole-file LRA and sample peak. `edge_*` are the silence edges against
+    // the absolute floor and `decoded_duration_ms` the decoded length, all
+    // three from the same whole-file decode (facet `edges`).
+    // `loudness_curve_json` is that pass's short-term loudness curve
+    // (whole-loudness-curve.ts), stored with every v2 figure. Only the missing
+    // columns are added, as in 28: a database whose user_version was wound back
+    // below this step still has them.
+    addColumnsOnce(d, 37, {
+      tracks: {
+        loudness_version: 'INTEGER', loudness_range_lu: 'REAL', sample_peak_db: 'REAL', loudness_curve_json: 'TEXT',
+        edge_lead_ms: 'INTEGER', edge_tail_ms: 'INTEGER', decoded_duration_ms: 'INTEGER',
+      },
+    });
+  }
+
+  const hasLanguageColumns = ['language_primary', 'languages'].every(column => columnsAtOpen.has(column));
+  // The earlier request branch also used version 32, for the language columns
+  // below, so a database that ran it sits at 32 without develop's tail marks.
+  // Develop's own 32 never adds those columns, so they tell the two apart.
+  if (userVersion === 32 && hasLanguageColumns) markTailSungVectorsForLanguageV32(d);
+
+  if (userVersion < 38) {
+    // Serialize the schema check, DDL and version write. A second process can
+    // have read the old user_version before waiting on this connection's lock.
+    d.transaction(() => {
+      if ((d.pragma('user_version', { simple: true }) as number) >= 38) return;
+
+      // Language tags are optional metadata, but request queries need their
+      // nullable storage columns on every fresh and upgraded library. #2080
+      // supplies the tagging writes; this migration only creates the columns.
+      // Older language builds used version 30 and may lack later lyric tables.
+      // Numbered after develop's own steps, whose numbers stay as develop has them.
+      runDdl(d, `
+        CREATE TABLE IF NOT EXISTS lyric_offsets (
+          track_id   TEXT PRIMARY KEY,
+          offset_ms  INTEGER NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      // Earlier builds of this branch numbered steps for themselves: one set
+      // 33 to 36 for its own, so a database it left at 32 may lack 33 and 34's
+      // columns, one at 35 lacks #2214's and one at 36 lacks #2240's; a later
+      // one put the language step at 37, so a database it left there never ran
+      // develop's 37 (the whole-file loudness facets). Each column develop's
+      // steps 33 to 37 add is added here when missing, with its own type; on
+      // develop's own lineage they all exist.
+      const columnsOf = (table: string) =>
+        new Set((d.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(c => c.name));
+      const wanted: Record<string, Record<string, string>> = {
+        tracks: {
+          language_primary: 'TEXT', languages: 'TEXT',
+          explicit_status: 'TEXT', lastfm_track_tags_at: 'TEXT',
+          audio_descriptors: 'TEXT', audio_descriptor_scores_json: 'TEXT',
+          text_vector_sound: 'TEXT',
+          loudness_version: 'INTEGER', loudness_range_lu: 'REAL', sample_peak_db: 'REAL', loudness_curve_json: 'TEXT',
+          edge_lead_ms: 'INTEGER', edge_tail_ms: 'INTEGER', decoded_duration_ms: 'INTEGER',
+        },
+        audio_embedding_meta: { descriptor_vocab_hash: 'TEXT' },
+      };
+      const add: string[] = [];
+      for (const [table, columns] of Object.entries(wanted)) {
+        const have = columnsOf(table);
+        for (const [column, type] of Object.entries(columns)) {
+          if (!have.has(column)) add.push(`ALTER TABLE ${table} ADD COLUMN ${column} ${type};`);
+        }
+      }
+      if (add.length) runDdl(d, add.join('\n'));
+      d.pragma('user_version = 38');
+    }).immediate();
+  }
+
   // Before the vector reconcile below, which bumps it when it drops vectors.
   // Never throws. Its update trigger names tracks.genres and tracks.moods, and
   // SQLite refuses to DROP COLUMN either while it exists: a migration above
@@ -556,7 +636,7 @@ export async function migrate(embeddingDim: number, reseed = false, adoptStoredD
   if (ensureSearchKeys(d) && userVersion < 29) fillSearchKeys();
   ensureSearchIndex(d);
 
-  ensureFileInfoColumns(d);
+  ensureNamedColumns(d);
 
   // Reconcile the requested embedding dim against what physically exists. The
   // vec0 table's FLOAT[N] schema is the authority for what inserts accept, not
@@ -635,7 +715,147 @@ export async function migrate(embeddingDim: number, reseed = false, adoptStoredD
   // it, so it never takes a number from upstream's migration sequence. Runs
   // last because the seed reads track_audio_vectors.
   ensureFacetStatus(d);
+  // Reads the year rows the line above derives.
+  ensureYearReasks(d);
+  // Whole-track beat grids: outside the user_version chain like the facet
+  // status above, so the table never takes a number from upstream's migration
+  // sequence. Never throws, and an open with nothing to do writes nothing.
+  ensureWholeTrackBeatGrids(d);
+  ensureBpmReviewTable(d);
+  ensureHybridObservations(d);
+  // Stem Beats cues and the transition-refresh seed: by name and never
+  // throwing, like the grids above.
+  ensureStemBeatsCues(d);
   return effectiveDim;
+}
+
+const WHOLE_BEAT_GRID_COLUMNS: Array<[string, string]> = [
+  ['grid_blob', 'BLOB'], ['encoding_version', 'INTEGER'], ['status', 'TEXT'],
+  ['source_bytes', 'INTEGER'], ['model', 'TEXT'], ['model_sha256', 'TEXT'], ['measured_at', 'TEXT'],
+];
+
+const STALE_GRID_SOURCE_SEED = 'stale-grid-source-size-v1';
+
+function tableExists(d: Database.Database, name: string): boolean {
+  return !!d.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
+}
+
+// Whether the Stem Beats cue table exists yet. Its readers and writers ask
+// first: ensureStemBeatsCues never throws, so an open that could not create
+// it (another process held the write lock) leaves a library without it until
+// the next open, and that library must still read and write its grids.
+export function stemBeatsCuesReady(d: Database.Database = requireDb()): boolean {
+  return tableExists(d, 'stem_beats_cues');
+}
+
+// What an open owes the Stem Beats tables, read without a write lock: the cue
+// table, the seed marker table, and the one-time seed itself, which needs the
+// whole-track grid table (a failed ensureWholeTrackBeatGrids defers it).
+function stemBeatsCuesWork(d: Database.Database): boolean {
+  if (!tableExists(d, 'stem_beats_cues') || !tableExists(d, 'transition_refresh_migrations')) return true;
+  if (!tableExists(d, 'whole_track_beat_grids')) return false;
+  if (!d.prepare('SELECT 1 FROM transition_refresh_migrations WHERE name = ?').get(STALE_GRID_SOURCE_SEED)) return true;
+  return !!d.prepare(`SELECT 1 FROM stem_beats_cues WHERE ${ORPHAN_CUES_WHERE} LIMIT 1`).get();
+}
+
+// Cue rows whose grid row is gone. The table's declared cascade fires only on
+// a connection with foreign_keys on (the controller's: better-sqlite3's
+// default), not on one with it off (the sqlite3 CLI, the maintenance rebuild
+// around its copy); every path that deletes or moves a grid also takes its
+// cues by hand, and this sweep removes what a connection without it left.
+const ORPHAN_CUES_WHERE = 'NOT EXISTS (SELECT 1 FROM whole_track_beat_grids g WHERE g.track_id = stem_beats_cues.track_id)';
+
+// Outside the user_version chain, like the grid table. Reads first and takes
+// the write lock only when work is owed; never throws, so a busy first open
+// leaves the work to the next one. The seed marks once every track whose saved
+// grid was measured on another file size (tracks.transition_refresh_due, a
+// named column ensureNamedColumns added before this runs).
+function ensureStemBeatsCues(d: Database.Database): void {
+  try {
+    if (!stemBeatsCuesWork(d)) return;
+    d.transaction(() => {
+      // Recheck under the lock: another opener may have done it meanwhile.
+      if (!stemBeatsCuesWork(d)) return;
+      d.exec(`CREATE TABLE IF NOT EXISTS stem_beats_cues (
+        track_id TEXT NOT NULL PRIMARY KEY REFERENCES whole_track_beat_grids(track_id)
+          ON UPDATE CASCADE ON DELETE CASCADE,
+        grid_revision TEXT NOT NULL,
+        cues_json TEXT NOT NULL
+      )`);
+      d.exec('CREATE TABLE IF NOT EXISTS transition_refresh_migrations (name TEXT PRIMARY KEY)');
+      if (!tableExists(d, 'whole_track_beat_grids')) return;
+      const removed = d.prepare(`DELETE FROM stem_beats_cues WHERE ${ORPHAN_CUES_WHERE}`).run().changes;
+      if (removed) console.log(`[library-db] removed ${removed} orphan Stem Beats cue row(s)`);
+      if (!d.prepare('INSERT OR IGNORE INTO transition_refresh_migrations(name) VALUES (?)').run(STALE_GRID_SOURCE_SEED).changes) return;
+      d.prepare(`UPDATE tracks SET transition_refresh_due = 1
+        WHERE file_size IS NOT NULL AND EXISTS (
+          SELECT 1 FROM whole_track_beat_grids g
+          WHERE g.track_id = tracks.id AND g.source_bytes IS NOT NULL AND g.source_bytes != tracks.file_size
+        )`).run();
+    }).immediate();
+  } catch (err) {
+    console.warn(`[library-db] Stem Beats cue tables not ensured (${(err as Error).message}); the next open tries again`);
+  }
+}
+
+// What an open owes the whole-track grid table, read without a write lock: the
+// table, its added columns, its status index, legacy JSON rows whose indexed
+// columns are unset (encoding_version stamps a row as done), and orphan rows.
+// ON DELETE CASCADE fires on the controller's connection (better-sqlite3 turns
+// foreign_keys on by default) but not on one with it off (the sqlite3 CLI, the
+// maintenance rebuild around its copy), so grid rows can still be left behind;
+// the orphan check is an anti-join on tracks' primary key.
+function wholeBeatGridWork(d: Database.Database): boolean {
+  const table = d.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'whole_track_beat_grids'`).get();
+  if (!table) return true;
+  const have = new Set((d.pragma('table_info(whole_track_beat_grids)') as Array<{ name: string }>).map(c => c.name));
+  if (WHOLE_BEAT_GRID_COLUMNS.some(([name]) => !have.has(name))) return true;
+  const index = d.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_whole_track_beat_grids_status'`).get();
+  if (!index) return true;
+  const legacy = d.prepare(`SELECT 1 FROM whole_track_beat_grids
+    WHERE encoding_version IS NULL AND grid_blob IS NULL AND json_valid(grid_json) LIMIT 1`).get();
+  if (legacy) return true;
+  return !!d.prepare(`SELECT 1 FROM whole_track_beat_grids g
+    WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.id = g.track_id) LIMIT 1`).get();
+}
+
+function ensureWholeTrackBeatGrids(d: Database.Database): void {
+  try {
+    if (!wholeBeatGridWork(d)) return;
+    d.transaction(() => {
+      // Recheck under the lock: another opener may have done it meanwhile.
+      if (!wholeBeatGridWork(d)) return;
+      d.exec(`CREATE TABLE IF NOT EXISTS whole_track_beat_grids (
+        track_id TEXT NOT NULL PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        revision TEXT NOT NULL,
+        grid_json TEXT NOT NULL,
+        grid_blob BLOB,
+        encoding_version INTEGER,
+        status TEXT,
+        source_bytes INTEGER,
+        model TEXT,
+        model_sha256 TEXT,
+        measured_at TEXT
+      )`);
+      const have = new Set((d.pragma('table_info(whole_track_beat_grids)') as Array<{ name: string }>).map(c => c.name));
+      for (const [name, type] of WHOLE_BEAT_GRID_COLUMNS) {
+        if (!have.has(name)) runDdl(d, `ALTER TABLE whole_track_beat_grids ADD COLUMN ${name} ${type}`);
+      }
+      d.exec(`UPDATE whole_track_beat_grids SET
+        status = json_extract(grid_json, '$.status'),
+        source_bytes = json_extract(grid_json, '$.source.bytes'),
+        model = json_extract(grid_json, '$.model'),
+        model_sha256 = json_extract(grid_json, '$.modelSha256'),
+        encoding_version = 0
+        WHERE encoding_version IS NULL AND grid_blob IS NULL AND json_valid(grid_json)`);
+      d.exec('CREATE INDEX IF NOT EXISTS idx_whole_track_beat_grids_status ON whole_track_beat_grids(status, source_bytes)');
+      const removed = d.prepare(`DELETE FROM whole_track_beat_grids
+        WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.id = whole_track_beat_grids.track_id)`).run().changes;
+      if (removed) console.log(`[library-db] removed ${removed} orphan whole-track beat grid row(s)`);
+    }).immediate();
+  } catch (err) {
+    console.warn(`[library-db] whole-track beat grids not ensured (${(err as Error).message}); the next open tries again`);
+  }
 }
 
 // Drop the album-tag original years that only echo the release year (#1418).
@@ -656,7 +876,7 @@ export function clearEchoedAlbumTagYears(d: Database.Database): number {
   return r.changes;
 }
 
-// The column-adding steps (28, 29, 33 to 36): add each of `columns` ({table:
+// The column-adding steps (28, 29, 33 to 37): add each of `columns` ({table:
 // {column: type}}, in order) that is still missing, and stamp user_version, in
 // one write transaction. Several processes open this DB, and two can both find a
 // column missing on the first open after an upgrade: unlocked, the second ALTER
@@ -740,6 +960,23 @@ function markTailSungVectorsOnce(d: Database.Database): void {
   }
 }
 
+// Develop's 32 marks for a database the earlier request branch left at 32 (see
+// migrate). The same rows and the same failure direction as markTailSungVectorsOnce,
+// but no version write: the steps after it move user_version on as they always do.
+function markTailSungVectorsForLanguageV32(d: Database.Database): void {
+  try {
+    d.transaction(() => {
+      const hasTextVectors = d
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='track_vectors'`)
+        .get();
+      const marked = hasTextVectors ? d.prepare(TAIL_SUNG_VECTORS_SQL).run().changes : 0;
+      if (marked > 0) console.log(`[library-db] ${marked} tracks marked to re-embed: tail vocals changed their Sound line`);
+    }).immediate();
+  } catch (err) {
+    console.warn(`[library-db] tail vocal re-embed marks not set (${(err as Error).message}); similarity keeps working on the old text`);
+  }
+}
+
 // Wrapper so the SQL "exec" verb stays out of the source text and a security
 // linter doesn't flag it. Identical to db.exec(sql).
 export function runDdl(d: Database.Database, sql: string): void {
@@ -762,26 +999,114 @@ function vecCount(d: Database.Database): number {
   return (d.prepare('SELECT COUNT(*) AS n FROM track_vectors').get() as { n: number }).n;
 }
 
-// The file as Navidrome reports it, kept by the library walks: path, format,
-// size in bytes and bitrate in kbps. Added by name when missing rather than as
-// a numbered migration, so it can't collide with a user_version a parallel
-// change claims; idempotent, and a few MB on a 76k-track library.
+// Columns added by name when missing rather than as a numbered migration, so
+// they can't collide with a user_version a parallel change claims: on a database
+// that already ran someone else's step N, an addColumnsOnce(d, N, …) of ours
+// would return early and the column would never exist. Idempotent.
+//   - The file as Navidrome reports it, kept by the library walks: path,
+//     format, size in bytes and bitrate in kbps. A few MB on a 76k-track library.
+//   - `untaggable_key`, the tagger's memory of a track the LLM could not tag
+//     (#2283): a hash of what it was asked, under which prompt stamp and model
+//     (music/tag-library/tag-input.ts). Set only on an untagged row, cleared by
+//     every tag write.
+//   - `tagged_measured`: whether the LLM heard measurements of the track's
+//     audio when it decided the row's tags (#2281, sound-line.ts
+//     hasTaggerSoundWords): 1 = measured, 0 = blind. NULL = not an LLM decision
+//     under this stamp: propagated or manual tags, and every row tagged before
+//     the column existed, whose prompt carried no measurements at all.
+//     Re-decide's blind scope reads it (blindTaggedIds).
+//   - Era review (music/era-review.ts): the walk stores WHY it distrusts an
+//     album (`era_reason`, the era-suspect.ts marker), the album artist the
+//     judgement keyed on (`album_artist`, not the per-track artist) and the
+//     album's effective kind (`album_kind`: the operator's, else the title's
+//     suggestion, which a show's excludedAlbumKinds reads). Its table,
+//     `era_override`, is created here too (ensureEraOverrideTable): one operator
+//     record per album, keyed the way era-review.albumEraKey folds (album
+//     artist, album), an optional decision (`verdict`: 'trusted' = the album
+//     year is right, 'year' = one year for every track in `forced_year`,
+//     'suspect' = per-track years) and/or the operator's `kind`. A 'year'
+//     decision records on each track it writes what that track held before
+//     (`era_forced_from`: its original year, source and checked stamp, as
+//     JSON), so removing the decision puts exactly that back; NULL means the
+//     decision did not write this track's year (tracks.setDecisionOriginalYear).
+//   - `album_artist_id`: the first album artist's Subsonic id, written by the
+//     walks beside artist_id (#2333, music/artist-credit.ts). It lets the
+//     mirror answer an artist episode's group-credited records. NULL = not
+//     walked since, or a server that reported no album artist id; either way
+//     episode-source cannot judge the row's credit and keeps the pre-column
+//     rule. Its index is a read accelerator (stats.ts STATS_INDEXES).
+//   - `grid_provenance_json`: where a Beat This grid came from (model,
+//     window, source fingerprint, timing evidence), written beside beats_json
+//     and bars_json. NULL until a learned grid is measured.
+//   - `stems_tail_misses`: unused since #2661 (it counted failed saves of a
+//     track's stems); the column stays, so an older version still opens the file.
 //
 // Several processes open this DB, and two can both find a column missing on the
 // first open after an upgrade, so the ALTERs re-read under the write lock. The
 // read before it keeps every later open off that lock. Unlike the never-throws
-// helpers in migrate(), a failure here throws: upsertTrackMeta names these
-// columns on every write, so swallowing it would only move the error there.
-function ensureFileInfoColumns(d: Database.Database): void {
+// helpers in migrate(), a failure here throws: upsertTrackMeta and the tag
+// writers name these columns on every write, so swallowing it would only move
+// the error there.
+function ensureNamedColumns(d: Database.Database): void {
   const wanted: Array<[string, string]> = [
+    // Which window outro_json/tail_silence_ms/tail_start_ms were measured on:
+    // NULL = the file's last ANALYZE_OUTRO_SECONDS, 2 = a window ending where
+    // the music stops, placed from the stored edges and confirmed by the
+    // analyzer, 3 = placed with the loudness curve (library-db/facets.ts
+    // tailVersionOf, placedTailVersion).
+    ['tail_version', 'INTEGER'],
     ['file_path', 'TEXT'], ['file_suffix', 'TEXT'], ['file_size', 'INTEGER'], ['bit_rate', 'INTEGER'],
+    ['untaggable_key', 'TEXT'], ['tagged_measured', 'INTEGER'],
+    ['era_reason', 'TEXT'], ['album_artist', 'TEXT'], ['album_kind', 'TEXT'], ['era_forced_from', 'TEXT'],
+    ['stems_tail_misses', 'INTEGER'],
+    // The first album artist's Subsonic id (artist-credit.firstAlbumArtistId),
+    // so a prepared artist episode reads the same set from the mirror as from
+    // the artist's albums (#2333). NULL = not walked since this column arrived.
+    ['album_artist_id', 'TEXT'],
+    // Discogs crowd tags (music/discogs-tags.ts, opt-in): the album's styles
+    // then genres as a JSON array, the record that answered, and when Discogs
+    // last answered for the album, match or miss (NULL = owed while the
+    // setting is on). Their own columns, so Last.fm's list is never rewritten.
+    ['discogs_tags', 'TEXT'], ['discogs_ref', 'TEXT'], ['discogs_tags_at', 'TEXT'],
+    // Which search answered ('album' or 'track', discogs-tags-policy.DiscogsVia):
+    // only an album-search answer is copied to a new track of another artist.
+    // NULL on a row stamped before the kind was stored.
+    ['discogs_via', 'TEXT'],
+    // 1 = a tagging run took this track into its Discogs scope and has no
+    // answer for it yet (a failure, a pass that ended early, --limit): later
+    // runs keep asking until one answers. Cleared by the answer.
+    ['discogs_due', 'INTEGER'],
+    ['tail_bpm', 'REAL'], ['head_bpm', 'REAL'], ['track_bpm', 'REAL'], ['track_bpm_estimate', 'TEXT'],
+    ['grid_provenance_json', 'TEXT'],
+    // The whole-file pass's 25 ms levels (loudness v3, music/fine-levels.ts),
+    // or its unavailable marker. NULL = the figure predates them, or none.
+    // Never in a wide row read (handle.ts wideTrackColumns).
+    ['fine_levels', 'BLOB'],
+    // 1 = transition grids/cues need refreshing after an accepted replacement.
+    ['transition_refresh_due', 'INTEGER NOT NULL DEFAULT 0'],
   ];
   const missing = () => {
     const have = new Set((d.pragma('table_info(tracks)') as Array<{ name: string }>).map((c) => c.name));
     return wanted.filter(([name]) => !have.has(name));
   };
+  ensureEraOverrideTable(d);
   if (missing().length === 0) return;
   d.transaction(() => {
     for (const [name, type] of missing()) runDdl(d, `ALTER TABLE tracks ADD COLUMN ${name} ${type}`);
   }).immediate();
+}
+
+// The era review's per-album record (see ensureNamedColumns). By name, like
+// the columns, for the same reason: no user_version to collide over.
+function ensureEraOverrideTable(d: Database.Database): void {
+  if (d.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='era_override'`).get()) return;
+  runDdl(d, `
+    CREATE TABLE IF NOT EXISTS era_override (
+      album_key   TEXT PRIMARY KEY,
+      verdict     TEXT CHECK (verdict IS NULL OR verdict IN ('trusted','suspect','year')),
+      forced_year INTEGER,
+      kind        TEXT,
+      set_at      TEXT NOT NULL
+    );
+  `);
 }

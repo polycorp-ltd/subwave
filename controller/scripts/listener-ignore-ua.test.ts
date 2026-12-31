@@ -4,14 +4,14 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dedupeListeners, withoutIgnored, type ListenerConnection } from '../src/broadcast/listeners.js';
+import { groupConnections, withoutIgnored, type ListenerConnection } from '../src/broadcast/listeners.js';
 
 const conn = (userAgent: string): ListenerConnection => ({ ip: '172.18.0.9', mount: '/stream.mp3', userAgent, connectedSeconds: 100 });
 
 test('matching sockets drop out of the count', () => {
   const conns = [conn('dubplata-systema/1'), conn('Mozilla/5.0 (X11; Linux x86_64) Chrome/140')];
-  assert.equal(dedupeListeners(withoutIgnored(conns, 'dubplata-systema')), 1);
-  assert.equal(dedupeListeners(withoutIgnored([conn('Dubplata-Systema')], 'dubplata-systema')), 0);
+  assert.equal(groupConnections(withoutIgnored(conns, 'dubplata-systema')).length, 1);
+  assert.equal(groupConnections(withoutIgnored([conn('Dubplata-Systema')], 'dubplata-systema')).length, 0);
 });
 
 test('empty or invalid pattern counts everyone', () => {

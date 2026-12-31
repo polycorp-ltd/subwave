@@ -5,7 +5,9 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { getSubwaveHome } from './util.ts';
+import { resolveSubwaveHome } from './home.ts';
+import { composeFileArgs } from './docker.ts';
+import { getSubwaveHome, readEnvValue } from './util.ts';
 
 // `prod-byo` is prod without the bundled Caddy: a prod sibling everywhere except
 // the URL helpers, which point at host-bound service ports, not the Caddy edge.
@@ -19,7 +21,7 @@ export interface ComposeFile {
 
 // Order matters: detectCompose() takes the first file with running containers,
 // so prod leads and wins on ambiguity. Computed lazily because `subwave init`
-// imports this module for the env enum before a home exists to resolve.
+// loads this module before a home exists to resolve.
 let _composeFiles: ComposeFile[] | null = null;
 export function getComposeFiles(): ComposeFile[] {
   if (_composeFiles) return _composeFiles;
@@ -136,8 +138,17 @@ export function runningImageRefs(file: ComposeFile): string[] {
 
 // Reads the same env vars the compose files bind with, so an operator who
 // overrides a host binding doesn't leave the CLI looking at the wrong port.
+// Same precedence as compose: the shell environment first, then the install's
+// .env. The working directory's .env is never read as such; resolveSubwaveHome()
+// uses the cwd only when it holds a docker-compose.yml, and then the cwd is the
+// install. Home resolution here never exits, so the URL helpers still return
+// the default port when no install resolves.
 function byoPort(name: 'WEB_PORT' | 'CONTROLLER_PORT' | 'ICECAST_PORT' | 'CADDY_PORT', fallback: number): number {
-  const raw = process.env[name];
+  let raw = process.env[name]?.trim();
+  if (!raw) {
+    const r = resolveSubwaveHome();
+    raw = r ? readEnvValue(resolve(r.home, '.env'), name) : undefined;
+  }
   if (!raw) return fallback;
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -181,11 +192,13 @@ export function inferEnvFromFilesystem(): Exclude<ComposeEnv, 'down'> | null {
   return null;
 }
 
-// Declared services, so the operator can pick one that isn't running.
+// Declared services, so the operator can pick one that isn't running. Asked with
+// the install's COMPOSE_FILE overlays, or a service only an overlay adds would
+// be unknown to `logs` and `restart`.
 export function listDeclaredServices(file: ComposeFile): string[] {
   const r = spawnSync(
     'docker',
-    ['compose', '-f', file.file, 'config', '--services'],
+    ['compose', ...composeFileArgs(file), 'config', '--services'],
     { cwd: getSubwaveHome(), encoding: 'utf8' },
   );
   if (r.status !== 0) return [];

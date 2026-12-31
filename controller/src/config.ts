@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { resolveActiveStationDir } from './stations/resolve.js';
 import { migrateNavidromeProfiles } from './stations/navidrome-migration.js';
-import { envEnum, envFloat, envInt, envStr, envUrl } from './util/env.js';
+import { envBoolOrUnset, envEnum, envFloat, envInt, envStr, envUrl } from './util/env.js';
 
 // Shared state ROOT. Compose passes STATE_DIR=/var/sub-wave; native dev falls
 // back to the repo-local state/ dir.
@@ -91,9 +91,26 @@ export const config = {
     // single-flight (one line-protocol worker cannot multiplex).
     concurrency: envInt('ANALYZE_CONCURRENCY', 1, { min: 1, max: 8 }),
     requestTimeoutMs: envInt('ANALYZE_REQUEST_TIMEOUT_MS', 120_000),
-    // Shorter deadline for transition renders: they run inside the pair-drain
-    // window and must lose the race to the drain's fallback crossfade.
-    renderTimeoutMs: envInt('ANALYZE_RENDER_TIMEOUT_MS', 60_000),
+    // A request carrying the whole-file facets (loudness v2, edges) reads the
+    // whole file, so it gets its own deadline. Keep it 60 s above the
+    // analyzer's ANALYZE_WHOLE_FILE_TIMEOUT_S (30-7200 s, default 900) so the
+    // analyzer reports its own timeout first; hence 90 s to 7260 s.
+    wholeFileTimeoutMs: envInt('ANALYZE_WHOLE_FILE_TIMEOUT_MS', 960_000, { min: 90_000, max: 7_260_000 }),
+    // In-flight jobs for a pass that plans ONLY whole-file facets: the sidecar
+    // runs those in their own lane (no model, one CPU thread each), so they can
+    // go wider than ANALYZE_CONCURRENCY. Capped by the sidecar's own figure.
+    wholeFileConcurrency: envInt('ANALYZE_WHOLE_FILE_CONCURRENCY', 4, { min: 1, max: 32 }),
+    // ANALYZE_WHOLE_FILE as the env sets it: true/false when set, null when
+    // unset. Set, it wins over the admin toggle (settings.audio.wholeFile);
+    // unset, the toggle decides, and it is on by default (#2585). Read the
+    // lane through music/whole-file-switch.ts `wholeFileWanted()`, never here.
+    wholeFile: envBoolOrUnset('ANALYZE_WHOLE_FILE', 'the Library toggle'),
+    // The most tails a regular run's automatic tail retake takes (#2482); the
+    // rest go next run. A retake is one tail-window request, plus a Demucs
+    // tail pass with vocal detection on, so the first run after an upgrade
+    // (every tail read before its edges) is spread over runs instead of
+    // queueing thousands at once. The run's own limit, when lower, wins.
+    tailRetakePerRun: envInt('ANALYZE_TAIL_RETAKE_PER_RUN', 100, { min: 1, max: 100_000 }),
     // How long a "no backend at all" answer is cached before re-probing. Only
     // the MISS is timed; a backend that answered is remembered for the process
     // lifetime. 0 disables the caching.
@@ -107,6 +124,12 @@ export const config = {
     voice: envStr('KOKORO_VOICE', 'bf_isabella'),   // British female, BBC-ish
     lang: envStr('KOKORO_LANG', ''),
     speed: envFloat('KOKORO_SPEED', TTS_SPEED, { min: 0.1 }),
+    // A shared Kokoro server to render on instead of the local worker (hosted
+    // boxes run one per box). Set => this engine never spawns its Python child
+    // or loads the model; voices, language and speed are unchanged. Empty =>
+    // local worker, as before. See audio/kokoro.ts. A trailing slash is
+    // dropped, since the routes are appended as `${url}/v1/...`.
+    url: envUrl('KOKORO_URL', '').replace(/\/+$/, ''),
   },
   // Chatterbox is opt-in (`--build-arg WITH_CHATTERBOX=1`). isAvailable() does an
   // existsSync on `python`, so an image built without it falls back to Piper.
@@ -181,6 +204,7 @@ export const config = {
     // On-demand SFX channel; radio.liq's sfx_queue mixes it UNDER the DJ voice.
     sfxFile: `${STATE_DIR}/sfx.txt`,
     autoPlaylist: `${STATE_DIR}/auto.m3u`,
+    streamClockFile: `${STATE_DIR}/stream-clock.json`,
     nowPlayingFile: `${STATE_DIR}/now-playing.json`,
     // Written by radio.liq when a jingle starts (#997). Jingles play outside the
     // voice serialiser, so airVoice reads this to hold spoken segments until the
@@ -244,8 +268,11 @@ export const config = {
     // Count-based hard no-repeat guard: neither pick path re-airs any of the last
     // N DISTINCT plays. Non-relaxable — it survives the filterPickerCandidates
     // starvation cascade. Clamped to library size at use (37.5% ceiling), so a
-    // small catalogue never fully blocks; 0 disables. Seeds the admin-tunable
-    // settings.llm.noRepeatWindow (env wins); listener requests stay exempt.
+    // small catalogue never fully blocks; 0 disables. NO_REPEAT_WINDOW only
+    // seeds the default of the admin-tunable settings.llm.noRepeatWindow
+    // (settings/defaults.ts): a value saved in Settings wins over it, and since
+    // every save writes the whole llm block, a station that has saved anything
+    // keeps its stored window whatever the env says. Listener requests stay exempt.
     noRepeatWindow: envInt('NO_REPEAT_WINDOW', 250, { min: 0 }),
   },
   curiosity: {
@@ -283,6 +310,12 @@ export const config = {
     ),
     // In-memory TTL before a browse refetches; POST /community/refresh busts it.
     ttlMs: envInt('COMMUNITY_CATALOG_TTL_MS', 30 * 60 * 1000),
+  },
+  llmPricing: {
+    url: envStr('LLM_PRICING_URL', '').toLowerCase() === 'off'
+      ? null
+      : envUrl('LLM_PRICING_URL', 'https://models.dev/api.json'),
+    cacheFile: `${STATE_DIR}/llm-pricing.json`,
   },
   server: {
     port: envInt('PORT', 7701, { min: 1, max: 65_535 }),

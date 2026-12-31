@@ -2,7 +2,9 @@
 // is the most expensive read in this module.
 
 import { SQL_HAS_MOODS, getDbNonce, requireDb } from './handle.js';
+import { ERA_ALBUM_KEY_SQL } from '../era-album-key.js';
 import type { LibraryStats } from './types.js';
+import { DAMAGED_DECODE_SQL } from './tracks.js';
 
 // Aggregate scans, polled from several admin pages; uncached they block
 // listener polls on the synchronous DB thread (#723). `token` is the
@@ -57,10 +59,9 @@ export function invalidateStats(): void {
 // scans. stats() above expires after 5 s and picks are minutes apart, so every
 // pick paid the whole dashboard bill on the synchronous DB thread (4.6 s on a
 // 76k-track library, measured with trace.phase). These only move when the
-// library is walked or tagged, and they size recency windows and gate show
-// locks, so a few minutes of staleness is harmless. The tagged total and
-// distinct artists come from a partial index; the coverage checks stop at the
-// first matching row.
+// library is walked or tagged, and they size recency windows and gate mood
+// tools, so a few minutes of staleness is harmless. The tagged total and
+// distinct artists come from a partial index.
 const PICK_STATS_TTL_MS = 10 * 60 * 1000;
 
 export interface PickStats {
@@ -69,8 +70,6 @@ export interface PickStats {
   distinctArtists: number;    // among tagged tracks
   withEmbedding: number;      // text vectors (tool registration + notes)
   withAudioEmbedding: number; // CLAP vectors
-  hasMoodCoverage: boolean;
-  hasEnergyCoverage: boolean;
   // Tagged tracks per mood, as stats().byMood: the picker registers a mood tool
   // only for covered moods (#1687's moodWildcard reads it), so leaving it out
   // silently drops that tool from every live pick.
@@ -113,8 +112,6 @@ export function pickStats(): PickStats {
       distinctArtists: s.distinctArtists,
       withEmbedding: s.withEmbedding,
       withAudioEmbedding: s.withAudioEmbedding,
-      hasMoodCoverage: Object.keys(s.byMood ?? {}).length > 0,
-      hasEnergyCoverage: Object.keys(s.byEnergy ?? {}).length > 0,
       byMood: { ...(s.byMood ?? {}) },
     };
     pickStatsCache = { at: now, value };
@@ -164,13 +161,64 @@ export function pickStats(): PickStats {
 const STATS_INDEXES: Array<[name: string, sql: string]> = [
   ['idx_tracks_tagged_artist', 'CREATE INDEX IF NOT EXISTS idx_tracks_tagged_artist ON tracks(LOWER(TRIM(artist)), moods) WHERE moods IS NOT NULL'],
   ['idx_tracks_analysed', 'CREATE INDEX IF NOT EXISTS idx_tracks_analysed ON tracks(bpm) WHERE bpm IS NOT NULL'],
+  // The Library's Mixes ranking (mix-pool.ts) reads the Track tempo and key of
+  // every track within reach of a target's tempo, up to half the library, and
+  // this holds every column it reads, so no wide row is visited but the few
+  // with a reviewed Head. Partial on both being measured, which the read's
+  // range implies, so SQLite still walks it as a covering index. It replaced
+  // idx_tracks_mix (bpm only), which RETIRED_STATS_INDEXES drops.
+  ['idx_tracks_mix_track', 'CREATE INDEX IF NOT EXISTS idx_tracks_mix_track ON tracks(COALESCE(track_bpm, bpm), id, musical_key, track_bpm, bpm) WHERE COALESCE(track_bpm, bpm) IS NOT NULL AND musical_key IS NOT NULL'],
   ['idx_tracks_vocal_measured', 'CREATE INDEX IF NOT EXISTS idx_tracks_vocal_measured ON tracks((vocal_ranges_json IS NOT NULL))'],
   ['idx_tracks_fail_count', 'CREATE INDEX IF NOT EXISTS idx_tracks_fail_count ON tracks(analyze_fail_count) WHERE analyze_fail_count IS NOT NULL'],
+  // damagedDecodeCount() and the Needs you CSV (few rows; partial, keyed on
+  // its own predicate columns, the WHERE spelled exactly as they query it).
+  ['idx_tracks_damaged_decode', `CREATE INDEX IF NOT EXISTS idx_tracks_damaged_decode ON tracks(peak_db, loudness_lufs) WHERE ${DAMAGED_DECODE_SQL}`],
   ['idx_tracks_stats', 'CREATE INDEX IF NOT EXISTS idx_tracks_stats ON tracks(energy, source, tagged_at, artist, genres, moods) WHERE moods IS NOT NULL'],
+  // The era review (Library → Era). album_kind answers a show's
+  // excludedAlbumKinds on every pick (tracks.albumKindTrackIds); the album key
+  // answers each per-album read and write (era-review.ts). Both scanned the
+  // wide rows on the controller's thread. The key is an EXPRESSION index, so it
+  // is built on the very string every lookup uses (era-album-key.ts).
+  ['idx_tracks_album_kind', 'CREATE INDEX IF NOT EXISTS idx_tracks_album_kind ON tracks(album_kind)'],
+  ['idx_tracks_era_album_key', `CREATE INDEX IF NOT EXISTS idx_tracks_era_album_key ON tracks(${ERA_ALBUM_KEY_SQL})`],
+  // A prepared artist episode's mirror read (queries.artistCatalogue, #2333):
+  // `artist_id = ? OR album_artist_id = ?` runs as two index lookups only with
+  // this beside idx_tracks_artist_id; without it, the OR scans the table.
+  ['idx_tracks_album_artist_id', 'CREATE INDEX IF NOT EXISTS idx_tracks_album_artist_id ON tracks(album_artist_id)'],
+  // The Library counts line (library-overview.ts): every column its one pass
+  // reads, so the pass walks this index and never the wide rows, and the era
+  // albums still to review. Last: idx_tracks_era_open names a column added by
+  // name (schema.ts ensureNamedColumns), and a failed build stops the loop.
+  ['idx_tracks_overview', 'CREATE INDEX IF NOT EXISTS idx_tracks_overview ON tracks(id, album_id, artist_id, artist, album, title, genres, moods, audio_moods, lastfm_tags, duration_sec, bpm, musical_key, loudness_lufs, loudness_version)'],
+  ['idx_tracks_era_open', 'CREATE INDEX IF NOT EXISTS idx_tracks_era_open ON tracks(era_untrusted, album_artist, album, original_year)'],
+  // The Library's album and artist catalogue (library-catalogue.ts) reads
+  // idx_tracks_overview for most of a row and this for the four columns that
+  // index lacks, joined by id, so neither pass visits a wide row. Slim on
+  // purpose: a second copy of the overview's tag lists would cost several
+  // times the bytes. It names columns added by name too, so it stays last.
+  ['idx_tracks_catalogue', 'CREATE INDEX IF NOT EXISTS idx_tracks_catalogue ON tracks(id, year, tagged_at, album_artist, album_artist_id)'],
+  // The counts line's Discogs read (library-overview.ts discogsTagsById): only
+  // the rows that opt-in has tagged, so it costs nothing on a station without.
+  // Names a column added by name, like idx_tracks_era_open, so it goes last.
+  ['idx_tracks_discogs_tags', 'CREATE INDEX IF NOT EXISTS idx_tracks_discogs_tags ON tracks(id, discogs_tags) WHERE discogs_tags IS NOT NULL'],
 ];
+
+// Accelerators an earlier release built and nothing reads any more. Each is
+// dropped once, on an open that finds it, so it stops costing a write on every
+// row update; with none left the one sqlite_master read below finds nothing
+// and no write lock is taken.
+const RETIRED_STATS_INDEXES = ['idx_tracks_mix', 'idx_tracks_mix_entry'];
 
 export function ensureStatsIndexes(): void {
   const d = requireDb();
+  try {
+    const retired = (d.prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${RETIRED_STATS_INDEXES.map(() => '?').join(', ')})`,
+    ).all(...RETIRED_STATS_INDEXES) as Array<{ name: string }>).map(r => r.name);
+    for (const name of retired) d.prepare(`DROP INDEX IF EXISTS ${name}`).run();
+  } catch (err) {
+    console.warn(`[library-db] retired count indexes not dropped (${(err as Error).message}); the next open tries again`);
+  }
   try {
     const names = STATS_INDEXES.map(([name]) => name);
     const present = new Set((d.prepare(
@@ -220,8 +268,7 @@ function computePickStats(): PickStats {
   // The per-mood counts are one grouped pass over the moods JSON: the one scan
   // pickStats keeps, because a pick-time tool gate needs the counts, not just
   // a yes/no. It runs at most once per TTL and off the pick path after the
-  // first call. Mood coverage follows from it; energy still stops at the
-  // first hit.
+  // first call.
   const byMood: Record<string, number> = {};
   for (const r of d
     .prepare(
@@ -231,10 +278,7 @@ function computePickStats(): PickStats {
     .all() as Array<{ mood: string; n: number }>) {
     byMood[r.mood] = r.n;
   }
-  const hasMoodCoverage = Object.keys(byMood).length > 0;
-  // stats().byEnergy counts tagged rows only (#1732); coverage must agree.
-  const hasEnergyCoverage = !!d.prepare(`SELECT 1 FROM tracks WHERE energy IS NOT NULL AND ${SQL_HAS_MOODS} LIMIT 1`).get();
-  return { total, mirrorTotal, distinctArtists, withEmbedding, withAudioEmbedding, hasMoodCoverage, hasEnergyCoverage, byMood };
+  return { total, mirrorTotal, distinctArtists, withEmbedding, withAudioEmbedding, byMood };
 }
 
 // `fresh` skips the TTL, never the token, so the value is never older than the

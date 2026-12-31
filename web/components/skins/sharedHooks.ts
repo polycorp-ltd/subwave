@@ -10,9 +10,12 @@ import { useReducedMotion } from 'motion/react';
 import { usePlayerActions, usePlayerFeed } from '@/components/player/PlayerCore';
 import { useLiteMode } from '@/hooks/useLiteMode';
 import { isRefusedOutcome } from '@/lib/request-outcome';
+import { requestsClosedMessage } from '@/lib/requestsOpen';
 import { lastVoiceLine, voiceOnAirMs } from './shared';
 import { crossfadeSettled, crossfadeStart, crossfadeTo, type Crossfade } from './crossfade';
 import { fitSvgTexts } from './svgTextFit';
+import { sayDeviceVolume } from './useDial';
+import { useIsIOS } from '@/lib/hooks';
 
 /** Whether a skin may run a JS-driven (motion) transition right now. Lite
  *  mode's `animation: none !important` reaches only CSS keyframes, so a skin
@@ -20,7 +23,7 @@ import { fitSvgTexts } from './svgTextFit';
  *
  *  Reduced motion is not this hook's job: MotionConfig's reducedMotion="user"
  *  drops transforms app-wide. It preserves opacity-only transitions, so those
- *  must also call useReducedMotion() (see subamp's LCD latch). */
+ *  must also call useReducedMotion() (Subamp's LCD latch did, before Glass replaced it). */
 export function useSkinMotion(): boolean {
   const { lite } = useLiteMode();
   return !lite;
@@ -73,14 +76,20 @@ export interface RequestSlip {
   reset: () => void;
   sending: boolean;
   /** Submit the current text, or `text` when a skin keeps its own (Cipher's
-   *  tape). No-op while empty or already sending. */
+   *  tape). No-op while empty or already sending, and while closed. */
   send: (text?: string) => Promise<void>;
+  /** Requests are closed on the station right now (lib/requestsOpen.ts):
+   *  `ack` already carries the reason and `outcome` reads 'refused', so a skin
+   *  that shows its ack in place of the form says so before anyone types.
+   *  A skin hides its "send another" control while this holds. */
+  closed: boolean;
 }
 
 /** The shared request-slip state machine: compose → send → show the
  *  controller's ack (or the skin's fallback copy) → reset. */
 export function useRequestSlip(copy: RequestSlipCopy): RequestSlip {
   const { submitRequest, pollRequest } = usePlayerActions();
+  const closedMessage = requestsClosedMessage(usePlayerFeed().state);
   const [text, setText] = useState('');
   const [name, setName] = useState('');
   const [ack, setAck] = useState<string | null>(null);
@@ -134,7 +143,7 @@ export function useRequestSlip(copy: RequestSlipCopy): RequestSlip {
 
   const send = async (override?: string) => {
     const trimmed = (override ?? text).trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || closedMessage) return;
     stopPolling();
     setSending(true);
     try {
@@ -160,7 +169,18 @@ export function useRequestSlip(copy: RequestSlipCopy): RequestSlip {
     setAck(null);
     setOutcome(null);
   }, [stopPolling]);
-  return { text, setText, name, setName, ack, outcome, reset, sending, send };
+  // Closing clears the slip, so the answer to a request sent before the close
+  // never resurfaces when requests reopen: the form comes back empty. A send
+  // still in flight finishes first, then is cleared.
+  useEffect(() => {
+    if (closedMessage && !sending) reset();
+  }, [closedMessage, sending, reset]);
+  // Closed wins over a finished slip too: an answer to an earlier request is
+  // stale once the station has closed, and the form must not come back.
+  if (closedMessage && !sending) {
+    return { text, setText, name, setName, ack: closedMessage, outcome: 'refused', reset, sending, send, closed: true };
+  }
+  return { text, setText, name, setName, ack, outcome, reset, sending, send, closed: false };
 }
 
 export interface TrackLike {
@@ -198,7 +218,7 @@ export function useTrackLike(): TrackLike {
     let cancelled = false;
     setState({ songId, liked: false, count: 0 });
     if (!songId) return;
-    likeStatus().then(st => {
+    likeStatus(songId).then(st => {
       if (cancelled || !st) return;
       setEnabled(st.enabled !== false);
       // Only apply if the answer is about the track we asked for; a status
@@ -278,13 +298,17 @@ export function useCrossfade<T>(value: T, fadeMs: number): Crossfade<T> {
   return next;
 }
 
-/** Keyboard/button volume nudge — clamps to [0, 1] on whole-percent steps. */
+/** Keyboard/button volume nudge — clamps to [0, 1] on whole-percent steps. On
+ *  iOS, where the page can't move the level, it says so instead. */
 export function useVolumeNudge(): (delta: number) => void {
   const { setVolume } = usePlayerActions();
+  const ios = useIsIOS();
   return useCallback(
-    (delta: number) =>
-      setVolume(v => Math.min(1, Math.max(0, Math.round((v + delta) * 100) / 100))),
-    [setVolume],
+    (delta: number) => {
+      if (ios) sayDeviceVolume();
+      else setVolume(v => Math.min(1, Math.max(0, Math.round((v + delta) * 100) / 100)));
+    },
+    [setVolume, ios],
   );
 }
 
