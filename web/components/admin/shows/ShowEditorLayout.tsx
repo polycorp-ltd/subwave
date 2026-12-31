@@ -9,6 +9,7 @@ const SECTIONS = [
   { id: 'music', label: 'Music', hint: 'Mood, genre and era' },
   { id: 'playlists', label: 'Playlists', hint: 'Sources and exclusions' },
   { id: 'timing', label: 'Timing', hint: 'Track lengths and handoff' },
+  { id: 'imaging', label: 'Imaging', hint: 'Jingles and beds' },
   { id: 'appearance', label: 'Appearance', hint: 'The player on air' },
 ] as const;
 
@@ -140,7 +141,7 @@ export function ShowEditorSection({
       aria-labelledby={`${uid}-heading`}
       className="min-w-0 scroll-mt-24 lg:scroll-mt-6"
     >
-      <div className="mb-4 grid gap-1 border-b border-separator-strong pb-3">
+      <div className="mb-4 grid gap-1 bg-bar px-4 py-3">
         <h2 id={`${uid}-heading`} tabIndex={-1} className="v3-focus w-fit text-lg font-bold tracking-[-0.02em]">
           {title}
         </h2>

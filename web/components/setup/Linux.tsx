@@ -38,6 +38,12 @@ newgrp docker`}</CodeBlock>
               the current shell. Verify with{' '}
               <code className="bs-code-inline">docker compose version</code>.
             </p>
+            <p>
+              On a Linux desktop you can stop here and let the{' '}
+              <Link href="/setup/desktop" className="bs-link">desktop app</Link> install the
+              station. That route has had less testing on Linux than on a Mac. On a server,
+              carry on with the CLI.
+            </p>
           </div>
         </div>
 
@@ -74,7 +80,7 @@ newgrp docker`}</CodeBlock>
             </p>
             <CodeBlock>{`subwave setup`}</CodeBlock>
             <p>
-              Navidrome, the LLM, TTS and the DJ persona, then jingle rendering.
+              Navidrome, the LLM, TTS and the DJ persona, then jingle rendering (Jellyfin or Plex: pick it at /onboarding instead).
               If your reverse proxy already fronts this host, choose{' '}
               <strong>prod-byo</strong> at init time — that's the compose shape
               without the bundled Caddy, described on{' '}
@@ -207,7 +213,10 @@ newgrp docker`}</CodeBlock>
             <strong>NVIDIA card?</strong> The heavy analysis stack has a CUDA
             flavour — layer{' '}
             <code className="bs-code-inline">docker-compose.analyzer-gpu.yml</code>{' '}
-            over the default compose file.
+            over the default compose file. On a card older than an RTX 20-series,
+            also set <code className="bs-code-inline">ANALYZER_CUDA_TAG=pascal</code>{' '}
+            (or your card&rsquo;s architecture) in{' '}
+            <code className="bs-code-inline">.env</code>.
           </li>
         </ul>
         <div className="bs-callout">

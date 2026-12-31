@@ -3,7 +3,7 @@
 import { LLM_PROVIDER_FORM_KEYS } from './registry';
 
 import type { ChangeEvent } from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { notify, errorMessage } from '../../../lib/notify';
 import { adminResponse } from '../../../lib/admin-query';
 import { fieldAria } from '../../../lib/form';
@@ -20,12 +20,27 @@ import { ModelCombobox } from '../llm/ModelCombobox';
 import { LLM_ENV_VARS, groupProviders, llmProviderLabel } from '../llm/providerMeta';
 import { Advanced } from './section-chrome';
 import { ContextSizing } from './ContextSizing';
+import { CallModelsTable } from './CallModelsTable';
+import { callModelsForSave } from './call-models';
+import { DjBrainFields, brainVoiceKeyOnFile, savedBrainState } from './DjBrainFields';
+import {
+  DJ_BRAIN_BASE_URL, DJ_BRAIN_CHAT_MODEL, brainVoiceWirable, djBrainSettingsPatch,
+  isBrainRoute, isBrainVoice, isDjBrainUrl, sameBaseUrl, type DjBrainCheckResult,
+} from '../../../lib/djBrain';
 import { COMPAT_MODE_OPTIONS, compatDetectedNote, effectiveCompatMode, type CompatMode } from './compat-mode';
 import { pinnedFieldNames, type SwapEmbeddingPreview } from './llm-swap-copy';
 import {
+  LLM_BODY_PARAM_PRESETS, LLM_BODY_PARAMS_MAX, bodyParamProblem, bodyParamsPayload, fillBodyParamsPreset,
+  type LlmBodyParamRow, type LlmLegId,
+} from './llmBodyParams';
+import {
+  REASONING_EFFORT_OPTIONS, hostedReasoningHint, reasoningEffortHiddenHint, reasoningEffortHint,
+  reasoningEffortShown, setReasoningEffort, type ReasoningEffort, type ReasoningLegView,
+} from './reasoningEffort';
+import {
   SectionHeader, SaveBar, KeyStatus, KeyTestResult, KEY_HINTS, NowBanner,
   headerMap,
-  type SectionProps, type LlmHeaderRow,
+  type SectionProps, type LlmHeaderRow, type FormState,
 } from './shared';
 import {
   LLM_HEADER_NAME_RE,
@@ -75,9 +90,8 @@ function GeminiSafetyEditor({ value, onChange, idPrefix }: {
         ))}
       </div>
       <div {...aria.descriptionProps} className="field-hint mt-2">
-        Checked categories block content with medium or high probability of harm.
-        Unchecked categories allow it. Primary and fallback settings are independent
-        and apply only when that model uses Google.
+        Checked categories block content with a medium or high probability of harm. Primary and
+        fallback are set separately, and apply only when that model uses Google.
       </div>
     </div>
   );
@@ -153,6 +167,152 @@ export function HeaderRowsEditor({
         </Btn>
       </div>
     </div>
+  );
+}
+
+// One `{ key, value }` row list of request-body fields (#2296). Values that
+// parse as JSON (false, 128, {"a":1}, null) are sent as JSON, anything else
+// as a string. Problems are what the save would refuse, from the mirrored rule.
+function BodyParamRowsEditor({ rows, onChange, idPrefix, keyPlaceholder, valuePlaceholder, addLabel }: {
+  rows: LlmBodyParamRow[];
+  onChange: (next: LlmBodyParamRow[]) => void;
+  idPrefix: string;
+  keyPlaceholder: string;
+  valuePlaceholder: string;
+  addLabel: string;
+}) {
+  const setRow = (i: number, patch: Partial<LlmBodyParamRow>) =>
+    onChange(rows.map((r, n) => (n === i ? { ...r, ...patch } : r)));
+  return (
+    <div className="flex flex-col gap-2">
+      {rows.map((r, i) => {
+        const err = bodyParamProblem(r, rows);
+        return (
+          <div key={`${idPrefix}-${i}`} className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-stretch gap-2 sm:flex-nowrap">
+              <Input
+                value={r.key}
+                onChange={(e: ChangeEvent<HTMLInputElement>) => setRow(i, { key: e.target.value })}
+                placeholder={keyPlaceholder}
+                aria-label="Field name"
+                className="max-w-[220px]"
+              />
+              <Input
+                value={r.value}
+                onChange={(e: ChangeEvent<HTMLInputElement>) => setRow(i, { value: e.target.value })}
+                placeholder={valuePlaceholder}
+                aria-label="Field value"
+                className="max-w-[260px]"
+              />
+              <Btn onClick={() => onChange(rows.filter((_, n) => n !== i))}>Remove</Btn>
+            </div>
+            {err && <div className="text-xs text-vermilion">{err}</div>}
+          </div>
+        );
+      })}
+      <div>
+        <Btn onClick={() => onChange([...rows, { key: '', value: '' }])} disabled={rows.length >= LLM_BODY_PARAMS_MAX}>
+          {addLabel}
+        </Btn>
+      </div>
+    </div>
+  );
+}
+
+// Both request-body lists for one leg, shown for the openai-compatible
+// transport (openai-compatible, local or hosted, and locca) only.
+// The Default / Low / Medium / High control under a leg's Reasoning switch
+// (#2296). Shown only while reasoning is On, and only where the leg can
+// express a level (reasoningEffort.ts); elsewhere a hint points at Request
+// parameters when the leg has them.
+function ReasoningEffortField({ leg, view, on, value, setForm }: {
+  leg: LlmLegId;
+  view: ReasoningLegView;
+  on: boolean;
+  value: ReasoningEffort;
+  setForm: SectionProps['setForm'];
+}) {
+  if (!on) return null;
+  if (!reasoningEffortShown(view)) {
+    const hint = reasoningEffortHiddenHint(view);
+    return hint ? <div className="field-hint mt-2 max-w-[480px]">{hint}</div> : null;
+  }
+  return (
+    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto] sm:items-center sm:gap-4">
+      <div>
+        <div className="text-[13px] font-bold">{leg === 'primary' ? 'Reasoning level' : 'Backup reasoning level'}</div>
+        <div className="field-hint mt-1 max-w-[440px]">{reasoningEffortHint(view)}</div>
+      </div>
+      <Seg
+        accent
+        value={value}
+        options={REASONING_EFFORT_OPTIONS.map(o => ({ id: o.id, label: o.label }))}
+        onChange={v => setForm(setReasoningEffort(leg, v as ReasoningEffort))}
+      />
+    </div>
+  );
+}
+
+function BodyParamsFields({ leg, bodyParams, toolCallBodyParams, setForm }: {
+  leg: LlmLegId;
+  bodyParams: LlmBodyParamRow[];
+  toolCallBodyParams: LlmBodyParamRow[];
+  setForm: SectionProps['setForm'];
+}) {
+  const setList = (list: 'bodyParams' | 'toolCallBodyParams', rows: LlmBodyParamRow[]) =>
+    setForm(f => (leg === 'primary'
+      ? { ...f, llm: { ...f.llm, [list]: rows } }
+      : { ...f, llm: { ...f.llm, fallback: { ...f.llm.fallback, [list]: rows } } }));
+  return (
+    <>
+      <div className="field">
+        <Label>Request parameters</Label>
+        <BodyParamRowsEditor
+          idPrefix={`llm-${leg}-body-param`}
+          rows={bodyParams}
+          onChange={rows => setList('bodyParams', rows)}
+          keyPlaceholder="enable_thinking"
+          valuePlaceholder="false"
+          addLabel="Add parameter"
+        />
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {LLM_BODY_PARAM_PRESETS.map(p => (
+            <Btn key={p.id} onClick={() => setForm(fillBodyParamsPreset(leg, p.id))}>
+              Fill for {p.label}
+            </Btn>
+          ))}
+        </div>
+        <div className="field-hint">
+          Extra fields for the body of every request to this server. SUB/WAVE&apos;s reasoning switch
+          does nothing on a hosted connection, so <strong>thinking settings go here</strong> (for a
+          Qwen3 on Hetzner or vLLM, <code>enable_thinking</code> = <code>false</code>; Fill adds that
+          row). Values like <code>false</code>, <code>128</code> or{' '}
+          <code>{'{"enable_thinking":false}'}</code> are sent as JSON. A field never replaces one
+          SUB/WAVE sets, and <code>model</code>, <code>messages</code>, <code>tools</code>,{' '}
+          <code>tool_choice</code> and <code>max_tokens</code> are refused. A server may accept a
+          budget field and ignore it, so check{' '}
+          <code>usage.completion_tokens_details.reasoning_tokens</code> in the debug log.
+        </div>
+      </div>
+      <div className="field">
+        <Label>Structured &amp; tool-call overrides</Label>
+        <BodyParamRowsEditor
+          idPrefix={`llm-${leg}-tool-call-param`}
+          rows={toolCallBodyParams}
+          onChange={rows => setList('toolCallBodyParams', rows)}
+          keyPlaceholder="thinking_budget"
+          valuePlaceholder="null"
+          addLabel="Add override"
+        />
+        <div className="field-hint">
+          Laid over the request parameters on picks, structured answers and every call that forces
+          a tool. <strong>Put the off-switch for thinking here</strong>: a model that thinks on these
+          calls truncates or is refused, and two short calls fail outright. <code>null</code> removes
+          a field from these calls. DashScope&apos;s Qwen also rejects a forced tool choice while
+          thinking; if picks error, set Tool choice to Auto.
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -242,6 +402,101 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
       return next;
     });
     if (pin && meta) setEmbedPinNotice({ model: meta.model, dim: meta.dim, newProvider: v });
+  };
+
+  // ── DJ Brain as the source ────────────────────────────────────────────────
+  // The hosted brain is a preset over openai-compatible (lib/djBrain.ts), so
+  // "DJ Brain" here is a view of the same form fields, not a provider. The
+  // choice is local state so typing a URL in the full form never flips the
+  // page mid-edit; it follows the SAVED route whenever that changes.
+  const brainSaved = savedBrainState(data.values);
+  const formCompatUrl = form.llm.providerBaseUrls['openai-compatible'] ?? '';
+  const [source, setSource] = useState<'brain' | 'own'>(
+    isBrainRoute({ provider: form.llm.provider, baseUrl: formCompatUrl, model: form.llm.model }) ? 'brain' : 'own',
+  );
+  const [syncedRouted, setSyncedRouted] = useState(brainSaved.routed);
+  if (syncedRouted !== brainSaved.routed) {
+    setSyncedRouted(brainSaved.routed);
+    setSource(brainSaved.routed ? 'brain' : 'own');
+  }
+  const brainMode = source === 'brain';
+  const [brainTesting, setBrainTesting] = useState(false);
+  const [brainCheck, setBrainCheck] = useState<DjBrainCheckResult | null>(null);
+  // The route the operator had before trying DJ Brain, put back if they return
+  // to their own provider without saving.
+  const ownRoute = useRef<{
+    llm: Pick<FormState['llm'], 'provider' | 'model' | 'providerBaseUrls' | 'headers' | 'bodyParams' | 'toolCallBodyParams'>;
+    embedding: FormState['embedding'];
+  } | null>(null);
+  const llmKeysOnFile = (data.values?.llm as { keys?: Record<string, unknown> } | undefined)?.keys || {};
+  const brainKeyOnFile = llmKeysOnFile['openai-compatible'] === 'set';
+
+  const selectSource = (next: string) => {
+    if (next === source) return;
+    if (next === 'brain') {
+      const { provider, model, providerBaseUrls, headers, bodyParams, toolCallBodyParams } = form.llm;
+      ownRoute.current = {
+        llm: { provider, model, providerBaseUrls, headers, bodyParams, toolCallBodyParams },
+        embedding: form.embedding,
+      };
+      changeLlmProvider('openai-compatible');
+      setForm(f => {
+        const cur = f.llm.providerBaseUrls['openai-compatible'] ?? '';
+        // Already a brain route (typed by hand in the full form): keep it whole.
+        if (provider === 'openai-compatible' && isBrainRoute({ provider, baseUrl: cur, model: f.llm.model })) return f;
+        return {
+          ...f,
+          llm: {
+            ...f.llm,
+            model: DJ_BRAIN_CHAT_MODEL,
+            providerBaseUrls: { ...f.llm.providerBaseUrls, 'openai-compatible': isDjBrainUrl(cur) ? cur : DJ_BRAIN_BASE_URL },
+            // Another server's gateway headers and body fields mean nothing to the brain.
+            headers: [], bodyParams: [], toolCallBodyParams: [],
+          },
+        };
+      });
+      // A preset's "clear the saved token" would wipe the key the brain needs.
+      setResetCompatKey(false);
+    } else {
+      const prev = ownRoute.current;
+      if (prev) setForm(f => ({ ...f, llm: { ...f.llm, ...prev.llm }, embedding: prev.embedding }));
+      ownRoute.current = null;
+    }
+    // A key typed for one source is never the other's: the brain would refuse
+    // another server's key, and a brain key must not reach another server. The
+    // provider-change effect misses this when both sides are openai-compatible.
+    setCompatKeyInput('');
+    setBrainCheck(null);
+    setSource(next === 'brain' ? 'brain' : 'own');
+  };
+
+  // Ask the brain what this key includes (POST /settings/dj-brain/check). A
+  // blank key reads the openai-compatible key on file.
+  const checkBrain = async (): Promise<DjBrainCheckResult> => {
+    if (!formCompatUrl.trim()) return { ok: false, voice: false, message: 'Enter a Base URL first', latencyMs: 0 };
+    try {
+      const r = await adminResponse(adminFetch, '/settings/dj-brain/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: compatKeyInput.trim(), baseUrl: formCompatUrl.trim() }),
+      });
+      return await r.json() as DjBrainCheckResult;
+    } catch (e) {
+      return { ok: false, voice: false, message: errorMessage(e), latencyMs: 0 };
+    }
+  };
+  const testBrain = async () => {
+    setBrainTesting(true);
+    setBrainCheck(null);
+    setBrainCheck(await checkBrain());
+    setBrainTesting(false);
+  };
+  // Read from the SAVED voice, not the form: an unsaved edit on TTS voice is
+  // not what the station speaks with.
+  const brainVoiceWiredToUrl = isBrainVoice(brainSaved.cloud, formCompatUrl);
+  const brainVoiceInputs = {
+    token: compatKeyInput,
+    brainVoiceKeyOnFile: brainVoiceKeyOnFile(data.values, formCompatUrl),
   };
 
   const primaryKeyVar = LLM_ENV_VARS[form.llm.provider];
@@ -354,6 +609,9 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
     // tested as typed; a row still showing the redaction sentinel resolves
     // server-side against the stored value.
     customHeaders: LlmHeaderRow[] = [],
+    // The leg's provider, so a server the station can't reach is named in the
+    // answer (locca, or the generic openai-compatible server).
+    provider = '',
   ) => {
     if (!baseUrl.trim()) { setResult({ ok: false, message: 'Set a Base URL first', latencyMs: 0 }); return; }
     if (!model.trim()) { setResult({ ok: false, message: 'Set a Model first', latencyMs: 0 }); return; }
@@ -368,6 +626,7 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
           baseUrl: baseUrl.trim(),
           model: model.trim(),
           headers: headerMap(customHeaders),
+          provider,
         }),
       });
       const j = await r.json() as { ok: boolean; message: string; latencyMs: number };
@@ -382,7 +641,33 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
   const save = async () => {
     const activeProvider = form.llm.provider;
     const activeFallbackProvider = form.llm.fallback.provider;
+    // A DJ Brain save that changes the route or the key asks the brain which
+    // plan the key is on, and wires (or unwires) the studio voice to match.
+    // Any other save on this page (a budget, the backup) leaves the voice
+    // alone, so a voice the operator chose since is never taken back.
+    let brainTts: ReturnType<typeof djBrainSettingsPatch>['tts'];
+    if (brainMode && (
+      !!compatKeyInput.trim() || !brainSaved.routed || !sameBaseUrl(brainSaved.brainUrl, formCompatUrl)
+    )) {
+      const check = await checkBrain();
+      setBrainCheck(check);
+      // The plan decides whether the voice is wired, so a save the brain can't
+      // vouch for stops here rather than guessing.
+      if (!check.ok) { notify.err(check.message); return; }
+      brainTts = djBrainSettingsPatch({
+        baseUrl: formCompatUrl,
+        token: compatKeyInput,
+        // A voice already on the brain keeps the model and voice chosen for it.
+        ...(brainVoiceWiredToUrl
+          ? { voiceModel: form.tts.cloud.model, voiceName: form.tts.cloud.voice }
+          : {}),
+        voice: brainVoiceWirable({ planHasVoice: check.voice, ...brainVoiceInputs }),
+        stationEngine: brainSaved.stationEngine,
+        voiceWiredToBrain: brainVoiceWiredToUrl,
+      }).tts;
+    }
     await saveSettings({
+      ...(brainTts ? { tts: brainTts } : {}),
       llm: {
         provider: activeProvider,
         model: form.llm.model,
@@ -391,8 +676,13 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
         repeatPenalty: form.llm.repeatPenalty,
         providerBaseUrls: form.llm.providerBaseUrls,
         headers: headerMap(form.llm.headers),
+        bodyParams: bodyParamsPayload(form.llm.bodyParams),
+        toolCallBodyParams: bodyParamsPayload(form.llm.toolCallBodyParams),
         compatibleMode: form.llm.compatibleMode,
         reasoning: form.llm.reasoning,
+        reasoningEffort: form.llm.reasoningEffort,
+        callRouting: form.llm.callRouting,
+        callModels: callModelsForSave(form.llm.callModels, form.llm.model),
         toolChoice: form.llm.toolChoice,
         pauseWhenEmpty: form.llm.pauseWhenEmpty,
         dailyTokenCap: form.llm.dailyTokenCap,
@@ -414,8 +704,13 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
           geminiSafety: { ...form.llm.fallback.geminiSafety },
           providerBaseUrls: form.llm.fallback.providerBaseUrls,
           headers: headerMap(form.llm.fallback.headers),
+          bodyParams: bodyParamsPayload(form.llm.fallback.bodyParams),
+          toolCallBodyParams: bodyParamsPayload(form.llm.fallback.toolCallBodyParams),
           compatibleMode: form.llm.fallback.compatibleMode,
           reasoning: form.llm.fallback.reasoning,
+          reasoningEffort: form.llm.fallback.reasoningEffort,
+          callRouting: form.llm.fallback.callRouting,
+          callModels: callModelsForSave(form.llm.fallback.callModels, form.llm.fallback.model),
           toolChoice: form.llm.fallback.toolChoice,
           ...(INLINE_KEY_PROVIDERS.includes(activeFallbackProvider) && compatFallbackKeyInput.trim()
             ? { apiKey: compatFallbackKeyInput.trim() }
@@ -456,19 +751,55 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
       <SectionHeader
         eyebrow="llm provider"
         title="The model that writes scripts and picks tracks."
-        sub="Ollama runs on the homelab box and needs no key; the cloud providers are opt-in. Switching here reroutes every LLM call, no redeploy."
+        sub="Use the hosted DJ Brain on one key, or your own provider: Ollama runs on the homelab box and needs no key, and the cloud providers are opt-in. Switching here reroutes every LLM call, no redeploy."
         metrics={[{ n: String((data.llm?.providers || []).length), l: 'providers' }]}
         manualHref="/manual/llm"
       />
 
       <Card title="Provider" sub="active routing">
         <div className="grid gap-[18px]">
-          <NowBanner label={<>Routing now · {llmProviderLabel(activeProvider)}</>}>
+          <NowBanner label={<>Routing now · {brainSaved.routed ? 'DJ Brain' : llmProviderLabel(activeProvider)}</>}>
             {activeModel
-              ? <>Model <code>{activeModel}</code>, every LLM call goes here. {llmDirty ? 'Your edits below aren’t live until you Save.' : 'This is the saved, running config.'}</>
+              ? <>Model <code>{activeModel}</code>, {savedLlm.callRouting && Object.keys(savedLlm.callModels || {}).length > 0 ? 'every LLM call without its own model under Context routing goes here' : 'every LLM call goes here'}. {llmDirty ? 'Your edits below aren’t live until you Save.' : 'This is the saved, running config.'}</>
               : <>No model is set for this provider yet.</>}
           </NowBanner>
 
+          <div className="field">
+            <Label>Source</Label>
+            <Seg
+              accent
+              value={source}
+              options={[
+                { id: 'brain', label: 'DJ Brain', title: 'The hosted brain: one key, nothing to run' },
+                { id: 'own', label: 'Your own provider', title: 'Ollama, a cloud provider or your own server' },
+              ]}
+              onChange={selectSource}
+            />
+            <div className="field-hint">
+              {brainMode
+                ? 'SUB/WAVE DJ Brain is the hosted model for your station. One key, no GPU and no provider account.'
+                : 'Run the model yourself or bring a provider account. DJ Brain is the hosted alternative on one key.'}
+            </div>
+          </div>
+
+          {brainMode && (
+            <DjBrainFields
+              data={data}
+              baseUrl={formCompatUrl}
+              model={form.llm.model}
+              onBaseUrl={v => setForm(f => ({ ...f, llm: { ...f.llm, providerBaseUrls: { ...f.llm.providerBaseUrls, 'openai-compatible': v } } }))}
+              onModel={v => setForm(f => ({ ...f, llm: { ...f.llm, model: v } }))}
+              token={compatKeyInput}
+              onToken={setCompatKeyInput}
+              keyOnFile={brainKeyOnFile}
+              check={brainCheck}
+              testing={brainTesting}
+              onTest={testBrain}
+              voiceNeedsKey={!!brainCheck?.voice && !brainVoiceWirable({ planHasVoice: true, ...brainVoiceInputs })}
+            />
+          )}
+
+          {!brainMode && (<>
           <div className="field">
             <div className="flex items-center gap-2">
               <Label>Provider</Label>
@@ -521,13 +852,11 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                 className="max-w-[200px]"
               />
               <div className="field-hint">
-                Tokens of context for <strong>local</strong> Ollama models.
-                Ollama&apos;s own default is 4096, which is too small for the DJ
-                agent: the prompt gets truncated and the model fails to pick a
-                track (the &ldquo;agent did not call the done tool&rdquo; error).
-                16384 is a safe default for a 7&ndash;9B model on a 12GB GPU;
-                raise it for reasoning models, lower it on tight VRAM. Set 0 to
-                use Ollama&apos;s default. Ignored for <code>:cloud</code> models.
+                Context tokens for <strong>local</strong> Ollama models. Ollama&apos;s default of 4096
+                truncates the DJ agent&apos;s prompt, and the pick fails (&ldquo;agent did not call the done
+                tool&rdquo;). 16384 suits a 7&ndash;9B model on a 12GB GPU; raise it for reasoning models,
+                lower it on tight VRAM. 0 uses Ollama&apos;s default. Ignored for cloud models
+                (<code>:cloud</code> or <code>-cloud</code>) and ollama.com.
               </div>
               <ContextSizing
                 adminFetch={adminFetch}
@@ -581,11 +910,9 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                 options={COMPAT_MODE_OPTIONS}
                 onChange={v => setForm(f => ({ ...f, llm: { ...f.llm, compatibleMode: v as CompatMode } }))} />
               <div className="field-hint">
-                Auto-detect asks the server what it is: llama.cpp, LM Studio, vLLM
-                or Ollama run as a local model; a cloud model or public API runs as
-                a hosted service; anything it cannot tell stays local. Hosted uses
-                native structured output and leaves sampling and reasoning controls
-                to the service. Local keeps the llama.cpp/vLLM request adjustments.
+                Auto-detect asks the server what it is: llama.cpp, LM Studio, vLLM or Ollama run as local;
+                a cloud model or public API runs as hosted; anything unclear stays local. Hosted uses native
+                structured output and leaves sampling and reasoning to the service.
                 {compatDetectedNote(form.llm.compatibleMode, data.llm?.compatDetection?.primary)}
               </div>
             </div>
@@ -642,6 +969,7 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                         setCompatKeyTesting,
                         setCompatKeyTest,
                         form.llm.headers,
+                        form.llm.provider,
                       )
                     }
                     disabled={compatKeyTesting || !primaryTestBaseUrl.trim()}
@@ -650,9 +978,8 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                   </Btn>
                 </div>
                 <div className="field-hint">
-                  Optional: only needed when the server requires bearer authentication
-                  (e.g. llama.cpp <code>--api-key</code>). Saved to{' '}
-                  <code>settings.json</code>, takes effect on next save.
+                  Only if the server requires bearer authentication (llama.cpp <code>--api-key</code>).
+                  Saved to <code>settings.json</code>.
                 </div>
               </div>
               {compatKeyTest && <KeyTestResult result={compatKeyTest} />}
@@ -668,16 +995,21 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                 onChange={rows => setForm(f => ({ ...f, llm: { ...f.llm, headers: rows } }))}
               />
               <div className="field-hint">
-                Sent on every request to this server, on top of the bearer token.
-                Only needed for gateways that route on a header of their own —
-                e.g. OpenCode Zen Go requires <code>x-opencode-session</code>,
-                whose value only has to be opaque and stable. Leave empty for a
-                plain llama.cpp / vLLM / LM Studio server. Values are hidden once
-                saved; a row showing <code>•••••• (on file)</code> keeps its
-                stored value unless you retype it, and clearing a row&apos;s
-                value or removing the row drops the header.
+                Sent on every request, on top of the bearer token. Only for gateways that route on their
+                own header: OpenCode Zen Go needs <code>x-opencode-session</code>, any stable opaque value.
+                Values are hidden once saved; a row showing <code>•••••• (on file)</code> keeps its value
+                unless you retype it, and clearing or removing a row drops the header.
               </div>
             </div>
+          )}
+
+          {INLINE_KEY_PROVIDERS.includes(form.llm.provider) && (
+            <BodyParamsFields
+              leg="primary"
+              bodyParams={form.llm.bodyParams}
+              toolCallBodyParams={form.llm.toolCallBodyParams}
+              setForm={setForm}
+            />
           )}
 
           {(form.llm.provider === 'locca' || (form.llm.provider === 'openai-compatible' && effectiveCompatMode(form.llm.compatibleMode, data.llm?.compatDetection?.primary) === 'local')) && (
@@ -696,14 +1028,11 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                 className="max-w-[200px]"
               />
               <div className="field-hint">
-                Repetition penalty sent to the local server (llama.cpp, vLLM, LM
-                Studio). llama.cpp&apos;s own default is <code>1.0</code> = OFF,
-                which lets the track-picker agent run away repeating a token block
-                and never finish a pick. <strong>1.15</strong> is a sane floor;
-                raise toward 1.25 if a model still loops. Set <code>1.0</code> to
-                disable (e.g. a vLLM server that rejects the{' '}
-                <code>repeat_penalty</code> field; its name there is{' '}
-                <code>repetition_penalty</code>).
+                Repetition penalty for the local server (llama.cpp, vLLM, LM Studio). llama.cpp&apos;s
+                default of <code>1.0</code> is off, which lets the picker loop on a token block and never
+                finish. <strong>1.15</strong> is a sound floor; go toward 1.25 if a model still loops.{' '}
+                <code>1.0</code> disables it, for a vLLM server that rejects <code>repeat_penalty</code>
+                (it calls it <code>repetition_penalty</code>).
               </div>
             </div>
           )}
@@ -796,6 +1125,17 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                       ? 'Discovering models…'
                       : 'No models discovered. Type a model ID manually.'}
             </div>
+            <CallModelsTable
+              leg="main"
+              legModel={form.llm.model}
+              models={primaryDiscovery.models}
+              value={form.llm.callModels}
+              onChange={callModels => setForm(f => ({ ...f, llm: { ...f.llm, callModels } }))}
+              on={form.llm.callRouting}
+              onToggle={callRouting => setForm(f => ({ ...f, llm: { ...f.llm, callRouting } }))}
+              provider={form.llm.provider}
+              savedProvider={savedLlm.provider}
+            />
           </div>
 
           {primaryKeyVar && (
@@ -815,20 +1155,16 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                 onChange={v => setForm(f => ({ ...f, llm: { ...f.llm, toolChoice: v } }))}
               />
               <div className="field-hint">
-                How the picker forces the model to return a structured pick.
-                <code>Required</code> (default) sends{' '}
-                <code>tool_choice:&quot;required&quot;</code>, the reliable path for
-                local models. Switch to <code>Auto</code> only if your server
-                <strong> crashes</strong> on a tool call: some newer vLLM images
-                (notably Intel/XPU builds) mishandle the guided-decoding backend
-                that <code>required</code> engages, while <code>auto</code> never
-                does. On <code>Auto</code> a capable model still calls the tool;
-                misses fall back to the stateless picker. Claude Sonnet 5.5,
-                Opus 5.5 and Fable 5 refuse forced tool calls, so they always
-                run on <code>Auto</code> whatever this is set to.
+                How the picker forces a structured pick. <code>Required</code> (default) sends{' '}
+                <code>tool_choice:&quot;required&quot;</code>, the reliable path for local models. Use{' '}
+                <code>Auto</code> only if your server <strong>crashes</strong> on a tool call, as some newer
+                vLLM images do (Intel/XPU builds). On <code>Auto</code> a capable model still calls the tool,
+                and a miss falls back to the stateless picker. Claude Sonnet 5.5, Opus 5.5 and Fable 5 refuse
+                forced tool calls, so they always run on <code>Auto</code>.
               </div>
             </div>
           )}
+          </>)}
         </div>
       </Card>
 
@@ -839,13 +1175,10 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
             <div>
               <div className="text-[13px] font-bold">Use a backup LLM</div>
               <div className="mt-0.5 max-w-[480px] text-[14px] leading-[1.5] text-muted">
-                When the primary host can&apos;t be reached (connection refused,
-                DNS failure, timeout, e.g. a GPU box that&apos;s powered off), the
-                call is retried once against this backup, then routes straight back
-                to the primary on the next call. A primary that&apos;s up but busy
-                (rate-limited or erroring) is <em>not</em> failed over. Heavy work
-                like library tagging stays on the primary, so a smaller backup
-                model is fine here.
+                When the primary host can&apos;t be reached (refused, DNS failure, timeout), the call is
+                retried once on this backup, and the next call goes back to the primary. A primary that is
+                up but rate-limited or erroring is <em>not</em> failed over. Library tagging stays on the
+                primary, so a smaller backup model is fine.
               </div>
             </div>
             <Seg
@@ -923,8 +1256,9 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                   />
                   <div className="field-hint">
                     Tokens of context for a <strong>local</strong> backup Ollama
-                    model. Set 0 for Ollama&apos;s default. Ignored for
-                    <code>:cloud</code> models.
+                    model. Set 0 for Ollama&apos;s default. Ignored for cloud
+                    models (<code>:cloud</code> or <code>-cloud</code>) and for
+                    ollama.com.
                   </div>
                 </div>
               )}
@@ -1000,6 +1334,7 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                             setCompatFallbackKeyTesting,
                             setCompatFallbackKeyTest,
                             form.llm.fallback.headers,
+                            form.llm.fallback.provider,
                           )
                         }
                         disabled={compatFallbackKeyTesting || !fallbackTestBaseUrl.trim()}
@@ -1030,6 +1365,15 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                 </>
               )}
 
+              {INLINE_KEY_PROVIDERS.includes(form.llm.fallback.provider) && (
+                <BodyParamsFields
+                  leg="fallback"
+                  bodyParams={form.llm.fallback.bodyParams}
+                  toolCallBodyParams={form.llm.fallback.toolCallBodyParams}
+                  setForm={setForm}
+                />
+              )}
+
               {(form.llm.fallback.provider === 'locca' || (form.llm.fallback.provider === 'openai-compatible' && effectiveCompatMode(form.llm.fallback.compatibleMode, data.llm?.compatDetection?.fallback) === 'local')) && (
                 <div className="field">
                   <Label>Repetition penalty (repeat_penalty)</Label>
@@ -1047,8 +1391,7 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                   />
                   <div className="field-hint">
                     Repetition penalty for the backup local server. <strong>1.15</strong>{' '}
-                    is a sane floor (llama.cpp&apos;s own default is <code>1.0</code> =
-                    off); set <code>1.0</code> to disable.
+                    is a sound floor; <code>1.0</code> disables it.
                   </div>
                 </div>
               )}
@@ -1069,12 +1412,9 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                     className="max-w-[200px]"
                   />
                   <div className="field-hint">
-                    The backup resolves its own budget, since it may be a different
-                    provider running a different model. <strong>0 = auto</strong>.
-                    Note the DJ is told how many rounds it has before a pick starts,
-                    and that promise has to hold on whichever leg ends up running &mdash;
-                    so the station uses the <em>lower</em> of the two numbers whenever
-                    the backup is enabled. 0&ndash;5.
+                    The backup has its own budget. <strong>0 = auto</strong>. The DJ is told its rounds before
+                    a pick starts, so with the backup enabled the station uses the <em>lower</em> of the two.
+                    0&ndash;5.
                   </div>
                 </div>
               )}
@@ -1162,6 +1502,17 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                           ? 'Discovering models…'
                           : 'No models discovered. Type a model ID manually.'}
                 </div>
+                <CallModelsTable
+                  leg="backup"
+                  legModel={form.llm.fallback.model}
+                  models={fallbackDiscovery.models}
+                  value={form.llm.fallback.callModels}
+                  onChange={callModels => setForm(f => ({ ...f, llm: { ...f.llm, fallback: { ...f.llm.fallback, callModels } } }))}
+                  on={form.llm.fallback.callRouting}
+                  onToggle={callRouting => setForm(f => ({ ...f, llm: { ...f.llm, fallback: { ...f.llm.fallback, callRouting } } }))}
+                  provider={form.llm.fallback.provider}
+                  savedProvider={savedLlm.fallback?.provider}
+                />
               </div>
 
               {fallbackKeyVar && (
@@ -1183,10 +1534,9 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                     }
                   />
                   <div className="field-hint">
-                    The backup&rsquo;s own setting, as for the primary above: <code>Required</code>{' '}
-                    (default) is the reliable path for local models; switch to <code>Auto</code> only
-                    if this backup&rsquo;s server crashes on a tool call. It moves with the leg when
-                    you swap the primary and backup.
+                    As for the primary: <code>Required</code>{' '}
+                    (default) is the reliable path for local models; use <code>Auto</code> only if this
+                    backup&rsquo;s server crashes on a tool call. It moves with the leg when you swap.
                   </div>
                 </div>
               )}
@@ -1196,7 +1546,7 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                   <div className="text-[13px] font-bold">Backup chain-of-thought</div>
                   <div className="mt-0.5 max-w-[480px] text-[14px] leading-[1.5] text-muted">
                     {form.llm.fallback.provider === 'openai-compatible' && effectiveCompatMode(form.llm.fallback.compatibleMode, data.llm?.compatDetection?.fallback) === 'hosted'
-                      ? 'Hosted compatible services control their own reasoning; this switch is ignored for this backup.'
+                      ? hostedReasoningHint(form.llm.fallback.model, true)
                       : 'Whether the backup model may emit a reasoning step. Off by default, like the primary.'}
                   </div>
                 </div>
@@ -1212,6 +1562,13 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
                   }
                 />
               </div>
+              <ReasoningEffortField
+                leg="fallback"
+                view={{ provider: form.llm.fallback.provider, model: form.llm.fallback.model, compatibleMode: effectiveCompatMode(form.llm.fallback.compatibleMode, data.llm?.compatDetection?.fallback) }}
+                on={form.llm.fallback.reasoning}
+                value={form.llm.fallback.reasoningEffort}
+                setForm={setForm}
+              />
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto] sm:items-center sm:gap-4">
                 <div>
@@ -1242,7 +1599,7 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
             <div className="text-[13px] font-bold">Chain-of-thought</div>
             <div className="field-hint mt-1 max-w-[440px]">
               {form.llm.provider === 'openai-compatible' && effectiveCompatMode(form.llm.compatibleMode, data.llm?.compatDetection?.primary) === 'hosted'
-                ? 'Hosted compatible services control their own reasoning; this switch is ignored for this connection.'
+                ? hostedReasoningHint(form.llm.model, false)
                 : <>When off, thinking-capable models skip their internal reasoning
               step (Ollama, Qwen3, Gemini, OpenAI o-series/gpt-5, Claude,
               DeepSeek). DJ scripts and structured picks are short, so thinking
@@ -1261,6 +1618,13 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
             onChange={v => setForm(f => ({ ...f, llm: { ...f.llm, reasoning: v === 'on' } }))}
           />
         </div>
+        <ReasoningEffortField
+          leg="primary"
+          view={{ provider: form.llm.provider, model: form.llm.model, compatibleMode: effectiveCompatMode(form.llm.compatibleMode, data.llm?.compatDetection?.primary) }}
+          on={form.llm.reasoning}
+          value={form.llm.reasoningEffort}
+          setForm={setForm}
+        />
 
         <div className="field mt-4">
           <Label>Max response size (tokens)</Label>
@@ -1277,13 +1641,10 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
             className="max-w-[200px]"
           />
           <div className="field-hint">
-            Caps the tokens the model may generate per response: the size
-            of each reply, not a daily total. <strong>0 = use the built-in
-            defaults</strong> (the default). Set a value (500&ndash;8000) to
-            shrink it: useful on a local model with a small context window, where
-            an oversized allowance crowds out the system prompt and tool
-            list and risks truncation, especially with reasoning off, where
-            replies are short anyway. Values between 1 and 499 round up to 500.
+            The most tokens the model may generate per response. <strong>0 = the built-in
+            defaults</strong>. A value (500&ndash;8000) shrinks it, for a local model with a small
+            context window where a large allowance crowds out the prompt and tool list. 1 to 499 round
+            up to 500.
           </div>
         </div>
       </Card>
@@ -1321,10 +1682,8 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
           <div>
             <div className="text-[13px] font-bold">Pause DJ when empty</div>
             <div className="field-hint mt-1 max-w-[440px]">
-              When on, the DJ stops all LLM calls (picks, links, IDs, hourly,
-              segments, requests) while Icecast reports zero listeners. The stream
-              keeps playing from the auto playlist, and the DJ resumes the moment
-              someone tunes in.
+              On, the DJ makes no LLM calls while nobody is listening. The stream plays from the auto
+              playlist and the DJ resumes when someone tunes in.
             </div>
           </div>
           <Seg
@@ -1354,12 +1713,10 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
             className="max-w-[200px]"
           />
           <div className="field-hint">
-            Hard ceiling on tokens the DJ may spend per day (UTC), counted from
-            the same usage stats as the token ticker. <strong>0 = unlimited</strong>
-            {' '}(the default; leave it off for a free local model). When set,
-            the DJ drops to the cheap picker and mutes optional segments as it
-            nears the cap, then stops calling the model entirely and coasts on the
-            auto playlist once it&rsquo;s hit; music never stops.
+            The most tokens the DJ may spend per day (UTC). <strong>0 = unlimited</strong>
+            {' '}(the default). Near the cap the DJ drops to the cheap picker and mutes optional
+            segments; at the cap it stops calling the model and coasts on the auto playlist. Music never
+            stops.
           </div>
         </div>
 
@@ -1379,9 +1736,8 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
               className="max-w-[200px]"
             />
             <div className="field-hint">
-              At this percent of the cap the DJ enters the cheap tier: stateless
-              pool picks, no links or station IDs, no weather/news/etc. 0 or 100
-              disables the soft tier (straight to the hard cap).
+              At this percent of the cap the DJ goes to the cheap tier: stateless pool picks, no links,
+              station IDs or weather and news. 0 or 100 skips the tier.
             </div>
           </div>
         )}
@@ -1391,10 +1747,8 @@ export function LlmSection({ data, form, setForm, busy, saveSettings, adminFetch
             <div>
               <div className="text-[13px] font-bold">Always answer requests</div>
               <div className="mt-0.5 max-w-[480px] text-[14px] leading-[1.5] text-muted">
-                When on, listener requests are still answered by the AI DJ even
-                over the cap; a human asked, so honour it. When off,
-                requests over the cap fall back to plain library matching like
-                everything else.
+                On, the AI DJ still answers listener requests over the cap. Off, requests over the cap
+                fall back to plain library matching.
               </div>
             </div>
             <Seg

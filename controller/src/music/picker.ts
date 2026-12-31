@@ -4,6 +4,7 @@ import type { ArtistEpisodeSource } from './episode-source.js';
 // library sources in buildCandidates(), one LLM call to pick one. Fallback for the session DJ agent.
 
 import * as subsonic from './subsonic.js';
+import * as playlistStore from './playlists.js';
 import { clearPickerSourceCache } from '../llm/tools.js';
 import { shortlistOffers } from './shortlist-offers.js';
 import * as library from './library.js';
@@ -24,10 +25,14 @@ import { normGenre, genreMatches, genreResolutionWarningOnce, preferGenre, prefe
 import { explicitGate } from './explicit-policy.js';
 import { resolveShowPlaylistPool, resolveExcludedPlaylistIds, type PlaylistPool } from './show-playlist.js';
 import { allowsMoodPlaylistDiscovery } from './discovery-policy.js';
-import { hardRecentFor, showNoRepeatGuard, strictShowLibraryPool } from './show-recency.js';
+import { episodeUnderSteer, openingArtistSpan, spaceOpeningList, steeredShow } from './steer.js';
+import type { Steer } from '../schemas/steer.js';
+import type { EnforcedFilters } from './filter-coverage-policy.js';
+import { hardRecentFor, pickFilters, showNoRepeatGuard, strictShowCatalogueSliced } from './show-recency.js';
 import * as likes from '../broadcast/likes.js';
 import { ARTIST_VARIETY_WINDOW } from '../broadcast/dj-agent/artist-guard.js';
-import { groundPickNote } from '../broadcast/dj-agent/pick-note.js';
+import { groundPickNote, onAirPickNoteLanguage } from '../broadcast/dj-agent/pick-note.js';
+import { pickNoteLanguageClause } from '../broadcast/dj-agent/pick-reason-language.js';
 
 // Raw Subsonic child, slimTrack library row, or Last.fm stub. A structural
 // superset of show-filter's FilterTrack and recency's CandidateLike.
@@ -143,20 +148,20 @@ function recordOffered(ids: Array<string | undefined>) {
 
 // Prefers the analyzer's numbers over the candidate's own ID3-derived fields
 // (#862), and carries the boundary keys (keyStart/keyEnd).
-function analysisFor(t: Candidate): { bpm: number | null; key: string | null; keyStart?: string | null; keyEnd?: string | null } {
-  return library.bpmKeyFor(t);
+function analysisFor(t: Candidate, side: 'head' | 'tail' | 'track'): { bpm: number | null; key: string | null; keyStart?: string | null; keyEnd?: string | null } {
+  return library.bpmKeyFor(t, side);
 }
 
 // Soft re-rank, never a filter: random base nudged up for tempo/harmonic
 // compatibility and freshness. Key compares the pair the transition meets.
-function softRankByCompat(pool: Candidate[], current: { bpm: number | null; key: string | null; keyEnd?: string | null }, aired: AiredIndex): Candidate[] {
+function softRankByCompat(pool: Candidate[], current: { bpm: number | null; key: string | null; keyEnd?: string | null }, aired: AiredIndex, programmeTarget: boolean): Candidate[] {
   const now = Date.now();
   const hasAnchor = current.bpm != null || current.key != null;
   return pool
     .map((t) => {
       const compat = hasAnchor
         ? (() => {
-            const a = analysisFor(t);
+            const a = analysisFor(t, programmeTarget ? 'track' : 'head');
             return 0.4 * bpmCompat(current.bpm, a.bpm) + 0.3 * keyCompat(current.keyEnd ?? current.key, a.keyStart ?? a.key);
           })()
         : 0;
@@ -169,8 +174,10 @@ function softRankByCompat(pool: Candidate[], current: { bpm: number | null; key:
 
 // Show music-steering filters, never-starve by default; `strict`
 // (show.filtersStrict) filters discovery sources too. Lists are OR within an
-// attribute, AND across them (#929); empty list = no constraint.
-type ShowFilter = { moods: string[]; genres: string[]; eras: YearRange[]; energies: string[]; vocals: VocalMode; strict?: boolean; excludeExplicit?: boolean } | null;
+// attribute, AND across them (#929); empty list = no constraint. `enforced` is what
+// the strict steps may apply of moods, energies and vocals once coverage is judged
+// (filter-coverage-policy.ts); the soft leans keep reading the show's own lists.
+type ShowFilter = { moods: string[]; genres: string[]; eras: YearRange[]; energies: string[]; vocals: VocalMode; strict?: boolean; excludeExplicit?: boolean; enforced?: EnforcedFilters | null } | null;
 export type StrictGenreResolution = { genres: string[]; warnings: string[] };
 
 // Exported for the in-order walk (music/playlist-order-next.ts), which needs the
@@ -236,7 +243,7 @@ async function tracksFromAlbums(albums: { id: string }[], perAlbum: number, max:
   return out;
 }
 
-async function buildCandidates(mood: string | null | undefined, recentIds: Set<string>, recentKeys: Set<string>, recentArtistRoots: Set<string>, recentAlbums: Set<string>, currentTrack: Candidate | null, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, showFilter: ShowFilter = null, hardRecentIds: Set<string> = new Set(), hardRecentKeys: Set<string> = new Set(), playlistPool: PlaylistPool | null = null, playlistStrict = false, blockedArtists: Set<string> = new Set(), strictGenreResolution: StrictGenreResolution = { genres: [], warnings: [] }, lengthLimits: { minTrackSec: number | null; maxTrackSec: number | null } = { minTrackSec: null, maxTrackSec: null }, exhaustiveRotation = false, excludedIds: Set<string> | null = null, episodeSource: ArtistEpisodeSource | null = null, hasPlaylistAnchor = false) {
+async function buildCandidates(mood: string | null | undefined, recentIds: Set<string>, recentKeys: Set<string>, recentArtistRoots: Set<string>, recentAlbums: Set<string>, currentTrack: Candidate | null, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, showFilter: ShowFilter = null, hardRecentIds: Set<string> = new Set(), hardRecentKeys: Set<string> = new Set(), playlistPool: PlaylistPool | null = null, playlistStrict = false, blockedArtists: Set<string> = new Set(), strictGenreResolution: StrictGenreResolution = { genres: [], warnings: [] }, lengthLimits: { minTrackSec: number | null; maxTrackSec: number | null } = { minTrackSec: null, maxTrackSec: null }, exhaustiveRotation = false, excludedIds: Set<string> | null = null, episodeSource: ArtistEpisodeSource | null = null, hasPlaylistAnchor = false, requireFreshArtist = false) {
   await library.load();
   const { minTrackSec, maxTrackSec } = lengthLimits;
   // A clean show, applied where each source enters: every never-starve step
@@ -270,6 +277,7 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
   // Free-text genres resolved to exact library tags once, up front. None
   // resolving means no genre filter at all, so a misspelling can't strand the show.
   const strictGenres = strictGenreResolution.genres;
+  const enforced = showFilter?.enforced ?? showFilter;
   const genreWarnings = strictGenreResolution.warnings;
   // Hard-prefer every set filter in strict mode; a no-op otherwise. Each
   // prefer* never-starves, so leaning a source can only tighten it.
@@ -278,9 +286,9 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
     if (!strict) return out;
     if (strictGenres.length) out = preferGenre(out, strictGenres);
     out = preferEra(out, showFilter!.eras);
-    out = preferMood(out, showFilter!.moods);
-    out = preferEnergyStrict(out, showFilter!.energies);
-    out = preferVocals(out, showFilter!.vocals);
+    out = preferMood(out, enforced!.moods);
+    out = preferEnergyStrict(out, enforced!.energies);
+    out = preferVocals(out, enforced!.vocals);
     return out;
   };
 
@@ -419,14 +427,14 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
   // (1f): name-contains matching leaks other shows' playlists in (#642).
   if (poolMoods.length && allowsMoodPlaylistDiscovery({ hasPlaylistAnchor, playlistTracks: playlistPool?.tracks })) {
     try {
-      const playlists = await memo('playlists', CACHE_TTL_MS, () => subsonic.getPlaylists());
+      const playlists = await memo('playlists', CACHE_TTL_MS, () => playlistStore.getPlaylists());
       const matched = playlists.filter((p: { name?: string | null }) =>
         poolMoods.some(m => p.name?.toLowerCase().includes(m.toLowerCase())));
       const plTracks: Candidate[] = [];
       for (const pl of matched.slice(0, 2)) {
         try {
           const songs = await memo(`playlist:${pl.id}`, CACHE_TTL_MS, () =>
-            subsonic.getPlaylist(pl.id),
+            playlistStore.getPlaylist(pl.id),
           );
           plTracks.push(...songs);
         } catch {}
@@ -551,9 +559,9 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
     selectionPool = applyStrictLocks(selectionPool, {
       genres: strictGenres,
       eras: showFilter!.eras,
-      moods: showFilter!.moods,
-      energies: showFilter!.energies,
-      vocals: showFilter!.vocals,
+      moods: enforced!.moods,
+      energies: enforced!.energies,
+      vocals: enforced!.vocals,
     }, { starve: false });
   }
 
@@ -562,11 +570,11 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
   const perArtist = new Map<string, number>();
   // Soft re-rank runs BEFORE the cap so compatible tracks survive the slice.
   const curAnalysis = rankTarget
-    || (currentTrack?.id ? analysisFor(currentTrack) : { bpm: null, key: null });
+    || (currentTrack?.id ? analysisFor(currentTrack, 'tail') : { bpm: null, key: null });
   // Minimum track length (#1573) — a SELECTION filter, unlike the max cap's
   // cue_out cut. never-starve here: the wider scope behind the agent's hard floor.
   const longEnough = applyTrackFloor(applyKnownTrackCeiling(selectionPool, maxTrackSec), minTrackSec, { starve: false });
-  const final = filterPickerCandidates(softRankByCompat(longEnough, curAnalysis, library.lastAiredInfo()), {
+  const final = filterPickerCandidates(softRankByCompat(longEnough, curAnalysis, library.lastAiredInfo(), !!rankTarget), {
     recentIds,
     recentKeys,
     recentArtistRoots,
@@ -582,6 +590,10 @@ async function buildCandidates(mood: string | null | undefined, recentIds: Set<s
     // Empty except on the agent path's artist-guard rescue (#1187). Enforced
     // inside the filter so the relaxation cascade keeps walking.
     blockedArtists,
+    // The spacing rescue (#2688) stops where artist spacing would relax. Both
+    // flags: the cascade's last stage drops the track guard AND spacing.
+    allowArtistRelaxation: !requireFreshArtist,
+    allowTrackRelaxation: !requireFreshArtist,
   });
 
   // Strict-genre diagnostics; `resolved` is null when no genre mapped to a tag.
@@ -640,10 +652,26 @@ function slimAlbum(album: string | null | undefined, title: string | null | unde
 // Build a candidate pool, ask the LLM to choose one; null when it can't.
 // Guard-rescue artist exclusions (#1187) hold through the whole starvation
 // cascade. Preserve the anchor as well as the rejected credit.
-export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null; avoidAnchorArtist?: string | null } = {}) {
+// `requireFreshArtist` answers null, before the model call, rather than relax
+// artist spacing (#2688).
+export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; key: string | null } | null = null, audioWaypoint: number[] | null = null, opts: { avoidArtist?: string | null; avoidAnchorArtist?: string | null; requireFreshArtist?: boolean; preview?: { steer: Steer; count: number; episode?: boolean; startNow?: boolean } } = {}): Promise<any> {
   await library.load();
-  ctx = await prepareEpisodeContext(ctx);
-  const episodeSource = showPreparation.read({ context: ctx }).music;
+  // A preview works out a steer's opening tracks without airing anything: it
+  // runs under the PROPOSED steer, writes no booth lines, charges no candidate
+  // its "offered" penalty, and fails loudly instead of falling back, because
+  // its answer is shown to the operator as what will play. `episode: false`
+  // says the show in `ctx` is not the one on air now (a start that ends a
+  // takeover), so no prepared episode belongs to it: the show preparation
+  // only knows the live show's, which would be the outgoing takeover's.
+  const preview = opts.preview ?? null;
+  if (preview) queue = Object.create(queue, { log: { value: () => {} } });
+  const ownEpisode = preview?.episode !== false;
+  ctx = ownEpisode ? await prepareEpisodeContext(ctx) : { ...ctx, episodeEditorial: '' };
+  // Judged where the pick will air: the context's own instant when it has one.
+  const pickAt = ctx?.at ? new Date(ctx.at) : new Date();
+  const steer = preview ? preview.steer : settings.activeSteer(pickAt.getTime());
+  let episodeSource: ReturnType<typeof showPreparation.read>['music'] | null = null;
+  if (ownEpisode) ({ episodeSource, context: ctx } = episodeUnderSteer(ctx, steer, (c) => showPreparation.read({ context: c }).music));
   const stats = library.pickStats(); // per pick: the narrow, cached counts (#1723)
   // Sized off the MIRROR, not `stats.total`, which counts only tagged tracks.
   const librarySize = stats.mirrorTotal || stats.total;
@@ -657,10 +685,13 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
   const recentAlbums = queue.recentAlbumKeys(settings.get().picker?.albumHours ?? 0);
   // Snapshot the predecessor this pick is expected to follow: the queued tail
   // wins over the track on air. Later queue mutations are not revalidated here.
-  const currentTrack = queue.upcoming?.at(-1)?.track ?? queue.current?.track ?? null;
+  // A preview follows the tail its Start will queue behind: with "start now",
+  // not a DJ pick that Start is about to drop (queue.tailTrack).
+  // One line: scripts/picker-show-source.test.ts evaluates this initializer.
+  const currentTrack = preview ? queue.tailTrack(preview.startNow === true) : queue.upcoming?.at(-1)?.track ?? queue.current?.track ?? null;
   // Prefer the show already resolved into ctx: near a boundary that is a
   // look-ahead, so the pool follows the show on air when the pick plays.
-  const activeShow = ctx?.activeShow !== undefined ? ctx.activeShow : settings.resolveActiveShow();
+  const activeShow = steeredShow(ctx?.activeShow !== undefined ? ctx.activeShow : settings.resolveActiveShow(pickAt), steer);
   const showFilter: ShowFilter = activeShow
     ? {
         moods: activeShow.moods ?? [],
@@ -681,6 +712,13 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
   // below, which counts the rotation this floor has already thinned.
   const minTrackSec = settings.effectiveMinTrackSec(activeShow);
   const maxTrackSec = settings.effectiveTrackLengthLimits(activeShow).selectionMaxSec;
+  // Same catalogue and same filter-coverage decision as the agent path: the
+  // episode's own while one steers (#2709).
+  const showCatalogue = await strictShowCatalogueSliced(library.candidateFilterTrackBatches(), {
+    show: activeShow, playlistTracks: playlistPool?.tracks ?? null, excludedIds, resolvedGenres: strictGenreResolution.genres, minTrackSec, maxTrackSec,
+  }, library.candidateFilterTracks);
+  const enforced = pickFilters(episodeSource, showCatalogue);
+  if (showFilter) showFilter.enforced = enforced;
   // Count-based hard no-repeat guard (last N distinct plays), non-relaxable. A
   // resolved strict playlist clamps to its own post-exclusion identity count;
   // soft/unresolved anchors stay library-scoped. Mirrors the agent.
@@ -688,17 +726,15 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     settings.get().llm?.noRepeatWindow ?? 0,
     librarySize,
     {
-      show: activeShow,
+      show: activeShow && { ...activeShow, ...enforced },
       playlistTracks: playlistPool?.tracks ?? null,
       episodeTracks: episodeSource?.tracks,
+      episodeAiringStartedAt: episodeSource?.airingStartedAt,
       excludedIds,
       resolvedGenres: strictGenreResolution.genres,
       minTrackSec,
       maxTrackSec,
-      // Same catalogue the agent path sizes its window from.
-      showLibraryPool: strictShowLibraryPool(activeShow?.filtersStrict ? library.candidateFilterTracks() : null, {
-        show: activeShow, excludedIds, resolvedGenres: strictGenreResolution.genres, minTrackSec, maxTrackSec,
-      }),
+      showLibraryPool: showCatalogue?.pool ?? null,
     },
   );
   const effN = noRepeat.window;
@@ -715,7 +751,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     const key = artistRootKey({ artist });
     if (key) blockedArtists.add(key);
   }
-  const { candidates: rawCandidates, sources, strictInfo, playlistInfo, explicitHeld } = await buildCandidates(ctx.dominantMood, recentIds, recentKeys, recentArtistRoots, recentAlbums, currentTrack, rankTarget, audioWaypoint, showFilter, hardRecentIds, hardRecentKeys, playlistPool, playlistStrict, blockedArtists, strictGenreResolution, { minTrackSec, maxTrackSec }, noRepeat.exhaustive, excludedIds, episodeSource, !!activeShow?.playlistIds?.length);
+  const { candidates: rawCandidates, sources, strictInfo, playlistInfo, explicitHeld } = await buildCandidates(ctx.dominantMood, recentIds, recentKeys, recentArtistRoots, recentAlbums, currentTrack, rankTarget, audioWaypoint, showFilter, hardRecentIds, hardRecentKeys, playlistPool, playlistStrict, blockedArtists, strictGenreResolution, { minTrackSec, maxTrackSec }, noRepeat.exhaustive, excludedIds, episodeSource, !!activeShow?.playlistIds?.length, !!opts.requireFreshArtist);
 
   // Excluded playlists: hard drop, no never-starve fallback.
   const candidates = excludedIds
@@ -723,6 +759,11 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
     : rawCandidates;
 
   if (candidates.length === 0) {
+    // The slot is still the guard's to fill, so none of the lines below hold.
+    if (opts.requireFreshArtist) {
+      queue.log('picker', `pool holds no eligible artist outside the spacing window (${varietyWindow} slots), skipping LLM pick`);
+      return null;
+    }
     const avoided = [opts.avoidArtist, opts.avoidAnchorArtist].filter(Boolean).join('", "');
     queue.log('picker', avoided
       ? `no candidates available excluding "${avoided}", skipping LLM pick`
@@ -735,7 +776,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
 
   if (candidates.some(c => creditInRoots(c, recentArtistRoots))) {
     queue.log('picker', `artist spacing relaxed (window ${varietyWindow} slots): no candidate survived spacing with the active selection rules; keeping music available`);
-    logEvent('pick.artistSpacingRelaxed', {
+    if (!preview) logEvent('pick.artistSpacingRelaxed', {
       agent: 'pool', basis: 'recent-window', window: varietyWindow,
       reason: 'no-eligible-fresh-artist', candidates: candidates.length,
     });
@@ -771,7 +812,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
   }
 
   // Every candidate reaching the model accrues its soft penalty.
-  recordOffered(candidates.map((c) => c.id));
+  if (!preview) recordOffered(candidates.map((c) => c.id));
 
   const airedNow = library.lastAiredInfo();
 
@@ -785,6 +826,12 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
   try {
     // Same show-brief plumbing as the agent picker, whose fallback this is.
     pickRaw = await dj.pickNextTrack({
+      // The reason is the Booth's pick line: in the on-air persona's language
+      // (pick-reason-language.ts), '' and so unchanged for English.
+      noteLanguageClause: pickNoteLanguageClause(onAirPickNoteLanguage(), 'the "reason" field'),
+      count: preview?.count ?? 1,
+      artistSpan: openingArtistSpan(varietyWindow),
+      steer: steer?.prompt || null,
       show: activeShow
         ? {
             name: activeShow.name,
@@ -798,7 +845,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
           }
         : null,
       candidates: candidates.map(c => {
-        const a = analysisFor(c);
+        const a = analysisFor(c, rankTarget ? 'track' : 'head');
         // Omitted, not false, when unaired can't be proven.
         const neverAired = unairedFlag(c, airedNow);
         // Join tags/analysis from the library store: Subsonic-sourced candidates
@@ -837,7 +884,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
       context: ctx,
       // The expected predecessor: the criteria judge the transition from it.
       current: currentTrack ? (() => {
-        const ca = analysisFor(currentTrack);
+        const ca = analysisFor(currentTrack, rankTarget ? 'track' : 'tail');
         const crec = currentTrack.id ? library.get(currentTrack.id) : null;
         return {
           title: currentTrack.title,
@@ -850,6 +897,7 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
       recentTransitions,
     });
   } catch (err) {
+    if (preview) throw err;
     // Top candidate rather than null: null drops the stream to auto.m3u.
     queue.log('error', `picker LLM failed: ${err.message} — falling back to first pool candidate`);
     if (candidates[0]?.id) offered.delete(candidates[0].id);
@@ -858,6 +906,30 @@ export async function pickViaPool(queue, ctx, rankTarget: { bpm: number | null; 
       reason: 'fallback (LLM pick failed)',
       source: candidates[0]._source,
     };
+  }
+
+  if (preview) {
+    const known = candidates.map(c => c.id).filter((id): id is string => Boolean(id));
+    const asked: unknown[] = Array.isArray(pickRaw?.ids) ? pickRaw.ids : [pickRaw?.id];
+    const picks: any[] = [];
+    for (const raw of asked.slice(0, preview.count)) {
+      const id = typeof raw === 'string' ? (known.includes(raw) ? raw : nearestId(raw, known)) : null;
+      const song = id ? candidates.find(c => c.id === id) : null;
+      if (song && !picks.includes(song)) picks.push(song);
+    }
+    // A strict playlist falls back to the wider pool rather than starve a live
+    // pick; a preview must not present such a track as the playlist's.
+    const inPlaylist = steer?.playlistId && playlistPool ? picks.filter(song => playlistPool.ids.has(song.id)) : picks;
+    if (picks.length && !inPlaylist.length) throw new Error('nothing in the playlist is eligible right now');
+    if (!inPlaylist.length) throw new Error('the model named no track from the pool');
+    // One call chose the whole list, so its own tracks are spaced here, against
+    // what the same pool offered (music/steer.ts). An artist episode is one
+    // artist by design, and a live pick spaces nothing inside it either.
+    const offered = steer?.playlistId && playlistPool ? candidates.filter(song => !!song.id && playlistPool.ids.has(song.id)) : candidates;
+    const spaced = episodeSource
+      ? { picks: inPlaylist, held: [], relaxed: false }
+      : spaceOpeningList(inPlaylist, offered, openingArtistSpan(varietyWindow));
+    return { picks: spaced.picks, pool: candidates.length, held: spaced.held.length, spacingRelaxed: spaced.relaxed };
   }
 
   let chosen = candidates.find(c => c.id === pickRaw?.id);

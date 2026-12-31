@@ -1,27 +1,53 @@
 import express from 'express';
 import path from 'node:path';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { requireAdmin } from '../../middleware/auth.js';
 import * as library from '../../music/library.js';
 import * as blocklist from '../../music/blocklist.js';
 import * as db from '../../music/library-db.js';
 import * as coverage from '../../music/library-coverage.js';
+import { exportAttentionCsv } from '../../music/library-overview.js';
 import * as subsonic from '../../music/subsonic.js';
 import * as lastfm from '../../music/lastfm.js';
+import { lastfmKeySkippedLine, listAfterArtistLookup } from '../../music/lastfm-tag-policy.js';
 import * as musicbrainz from '../../music/musicbrainz.js';
+import { lookupOriginalYearAnySource } from '../../music/original-year.js';
+import { discogsTagsEnabled } from '../../music/discogs-tags.js';
+import { albumSearchFor, discogsAlbumKey } from '../../music/discogs-tags-policy.js';
+import { answerDiscogsAlbum, discogsAlbumJob } from '../../music/tag-library/discogs-tags-pass.js';
 import * as settings from '../../settings.js';
 import * as embeddings from '../../music/embeddings.js';
 import { resolveEraYear } from '../../music/show-filter.js';
-import { tagBatch, TAGGER_CONTRACT_VERSION } from '../../music/tagger-core.js';
-import { promptVocabHash } from '../../music/embeddings.js';
-import { activeModelLabel } from '../../llm/provider.js';
+import { tagBatch } from '../../music/tagger-core.js';
+import { tagInputFor, recordTagAnswer, tagPromptStamp } from '../../music/tag-library/tag-input.js';
+import { tagModelLabel } from '../../music/tag-library/tag-model-label.js';
 import { queue } from '../../broadcast/queue.js';
 import {
   tagger, taggerView, startAnalyzer, startReconcile, taggerLogSince, taggerLogFiles, taggerLogFile,
 } from '../../broadcast/tagger.js';
-import { validateBodyAsync } from '../../middleware/validate.js';
+import { validateBody, validateBodyAsync } from '../../middleware/validate.js';
+import { parseReplacedAnswer } from '../../schemas/replaced-answer.js';
+import {
+  beatGridBackfillBodySchema, beatGridBackfillPauseBodySchema, beatGridSettingsBodySchema,
+  type BeatGridBackfillBody, type BeatGridSettingsBody,
+} from '../../schemas/beat-grid.js';
 import { manualTagSchema, originalYearSchema } from '../../schemas/library.js';
 import type { z } from 'zod';
 import { parseIntSafe, encodeCursor, decodeCursor } from './params.js';
+import { withStemBeatsWindows } from '../../music/stem-beats-extraction.js';
+import { requestStemBeatsAudition } from '../../music/analyzer.js';
+import { planStemBeatsPair } from '../../music/stem-beats-pair.js';
+import { listStemBeatsCandidates, prepareStemBeatsCues, prepareWholeBeatGrid, wholeBeatGridEnabled } from '../../music/whole-beat-grid.js';
+import { beatGridStatus, pauseBeatGridBackfill, startBeatGridBackfill, stopBeatGridBackfill } from '../../music/beat-grid-backfill.js';
+import { transitionRefreshDueIds } from '../../music/library-db/tracks.js';
+import { anyAnalyzerJobActive } from '../../music/analyzer-job-slot.js';
+import { listHybridResults, listSavedHybrid } from '../../music/hybrid-scan.js';
+import { bpmScanHistory, undoBpmScan, bpmReviewBusy, bpmReviewJob, cancelBpmReview, decideBpm, decideHybrid, bpmApprovalBatch, listBpmReviews, startBpmReview, undoBpmDecision } from '../../music/bpm-review.js';
+import {
+  bpmHybridBodySchema, type BpmHybridBody, bpmUndoScanSchema, type BpmUndoScan, bpmAvailabilityBodySchema, bpmDecisionBodySchema, bpmScanBodySchema, bpmUndoBodySchema,
+  type BpmAvailabilityBody, type BpmDecisionBody, type BpmScanBody, type BpmUndoBody,
+} from '../../schemas/bpm-review.js';
 
 type ManualTagBody = z.output<ReturnType<typeof manualTagSchema>>;
 type OriginalYearBody = z.output<ReturnType<typeof originalYearSchema>>;
@@ -41,6 +67,233 @@ interface LibrarySong {
 }
 
 export const router = express.Router();
+
+// tagger.running is the one single-flight slot for the tagger, the analysis
+// pass (startAnalyzer) and reconcile, so it covers every analysis pass.
+function libraryMaintenanceBusy() {
+  const phase = beatGridStatus().job?.status;
+  return tagger.running || phase === 'running' || phase === 'cancelling';
+}
+
+// What a BPM run waits for between tracks: library maintenance, and any
+// analyzer job (a background whole-track grid, pick-time stems), so its whole
+// file decodes never compete with them for the analyzer. Decisions only wait
+// on maintenance: a short stem job must not refuse an operator's click.
+function bpmReviewMustWait() {
+  return libraryMaintenanceBusy() || anyAnalyzerJobActive();
+}
+
+router.get('/library/suspect-bpm', requireAdmin, (req, res) => {
+  const offset = Math.max(0, parseIntSafe(req.query.offset, 0) ?? 0);
+  const limit = Math.min(100, Math.max(1, parseIntSafe(req.query.limit, 50) ?? 50));
+  if (req.query.view === 'hybrid') {
+    return res.json({ ...listHybridResults(offset, limit), job: bpmReviewJob(), history: bpmScanHistory() });
+  }
+  if (req.query.view === 'hybrid-saved') {
+    return res.json({ ...listSavedHybrid(offset, limit), job: bpmReviewJob(), history: bpmScanHistory() });
+  }
+  return res.json({ ...listBpmReviews(offset, limit, req.query.reviewed === '1',
+    req.query.view === 'no-beat' ? 'no-beat' : req.query.view === 'eligible' ? 'eligible' : req.query.view === 'review' ? 'review' : 'all'), job: bpmReviewJob(), history: bpmScanHistory() });
+});
+
+router.post('/library/suspect-bpm/undo-scan', requireAdmin, validateBody(bpmUndoScanSchema), (req, res) => {
+  if (libraryMaintenanceBusy() || bpmReviewBusy()) return res.status(409).json({ error: 'Library maintenance is running.' });
+  const restored = undoBpmScan((req.body as BpmUndoScan).batch);
+  if (restored == null) return res.status(409).json({ error: 'Refresh the scan history before undoing.' });
+  return res.json({ restored });
+});
+
+router.post('/library/suspect-bpm/availability', requireAdmin, validateBody(bpmAvailabilityBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { limit, ids } = req.body as BpmAvailabilityBody;
+  const { token, count } = bpmApprovalBatch(limit, ids ?? null);
+  return res.json({ canApply: count > 0, token, count });
+});
+
+router.post('/library/suspect-bpm/scan', requireAdmin, validateBody(bpmScanBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { mode, limit, ids, approvalToken, guardedIncreases } = req.body as BpmScanBody;
+  if (guardedIncreases && (mode !== 'upgrade' || !settings.get().audio.wholeTrackBeatGrids)) {
+    return res.status(400).json({ error: 'Guarded Hybrid increases require Scan & Upgrade BPM with Beat Grids enabled.' });
+  }
+  if (mode === 'apply' && (!approvalToken || bpmApprovalBatch(limit, ids ?? null).token !== approvalToken)) {
+    return res.status(409).json({ error: 'The eligible previews changed. Refresh and confirm again.' });
+  }
+  if (!startBpmReview(mode, limit, ids ?? null, libraryMaintenanceBusy, bpmReviewMustWait, approvalToken, guardedIncreases)) {
+    return res.status(409).json({ error: 'Library maintenance is already running or unavailable.' });
+  }
+  return res.status(202).json({ job: bpmReviewJob() });
+});
+
+router.post('/library/suspect-bpm/cancel', requireAdmin, (_req, res) => {
+  if (!cancelBpmReview()) return res.status(409).json({ error: 'No BPM scan is running.' });
+  return res.json({ job: bpmReviewJob() });
+});
+
+router.post('/library/suspect-bpm/decision', requireAdmin, validateBody(bpmDecisionBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { id, accept, bpm, proposed, token, choices } = req.body as BpmDecisionBody;
+  if (libraryMaintenanceBusy() || bpmReviewBusy()) return res.status(409).json({ error: 'Library maintenance is running.' });
+  if (!decideBpm(id, accept, bpm, proposed, true, token ?? undefined, choices, true)) {
+    return res.status(409).json({ error: 'This track changed. Refresh the BPM suggestions.' });
+  }
+  return res.json({ ok: true });
+});
+
+router.post('/library/suspect-bpm/hybrid', requireAdmin, validateBody(bpmHybridBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { id, action, basic, proposed } = req.body as BpmHybridBody;
+  if (libraryMaintenanceBusy() || bpmReviewBusy()) return res.status(409).json({ error: 'Library maintenance is running.' });
+  if (!decideHybrid(id, action, basic, proposed)) return res.status(409).json({ error: 'This track changed. Refresh the BPM suggestions.' });
+  return res.json({ ok: true });
+});
+
+router.post('/library/suspect-bpm/undo', requireAdmin, validateBody(bpmUndoBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { id, bpm, token, releaseOnly } = req.body as BpmUndoBody;
+  if (libraryMaintenanceBusy() || bpmReviewBusy()) return res.status(409).json({ error: 'Library maintenance is running.' });
+  if (!undoBpmDecision(id, bpm, token ?? undefined, releaseOnly === true)) return res.status(409).json({ error: 'This track changed. Refresh the BPM suggestions.' });
+  return res.json({ ok: true });
+});
+
+router.get('/library/beat-grids', requireAdmin, (_req, res) => res.json({
+  ...beatGridStatus(), latestStemPreparation: queue.latestStemPreparation(),
+}));
+
+router.get('/library/stem-beats/candidates', requireAdmin, (_req, res) => {
+  try {
+    return res.json({ tracks: listStemBeatsCandidates() });
+  } catch {
+    return res.status(503).json({ error: 'Stem Beats candidates could not be read.' });
+  }
+});
+
+router.patch('/library/beat-grids', requireAdmin, validateBody(beatGridSettingsBodySchema, { messages: 'verbatim' }), async (req, res) => {
+  const { paused, enabled, pickTimeDevice, pickTimeHybrid } = req.body as BeatGridSettingsBody;
+  await settings.update({ audio: {
+    ...(pickTimeHybrid !== undefined ? { pickTimeHybrid } : {}),
+    ...(paused !== undefined ? { beatGridBackgroundPaused: paused } : {}),
+    ...(enabled !== undefined ? { wholeTrackBeatGrids: enabled } : {}),
+    ...(pickTimeDevice !== undefined ? { beatGridPickTimeDevice: pickTimeDevice } : {}),
+  } });
+  return res.json(beatGridStatus());
+});
+
+router.post('/library/beat-grids/backfill', requireAdmin, validateBody(beatGridBackfillBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { limit, refresh, trackIds, refreshCues, cuesOnly, retaggedOnly } = req.body as BeatGridBackfillBody;
+  if (!wholeBeatGridEnabled()) return res.status(409).json({ error: 'Beat This is off.' });
+  if (((trackIds || cuesOnly) && !retaggedOnly) && !settings.get().transitions.stemMixes) {
+    return res.status(409).json({ error: 'Stem mixes are off, so there are no cues to prepare.' });
+  }
+  const refreshIds = retaggedOnly ? transitionRefreshDueIds(0) : trackIds;
+  if (retaggedOnly && !refreshIds?.length) return res.status(409).json({ error: 'No retagged tracks are waiting for transition refresh.' });
+  if (!startBeatGridBackfill(limit, refresh, () => tagger.running || bpmReviewBusy(), refreshIds, retaggedOnly || refreshCues,
+    (kind, message) => queue.log(kind, message), cuesOnly, retaggedOnly)) {
+    return res.status(409).json({ error: 'Library maintenance is already running or the library is unavailable.' });
+  }
+  return res.status(202).json(beatGridStatus());
+});
+
+router.patch('/library/beat-grids/backfill', requireAdmin, validateBody(beatGridBackfillPauseBodySchema, { messages: 'verbatim' }), (req, res) => {
+  const { paused } = req.body as { paused: boolean };
+  if (!pauseBeatGridBackfill(paused)) return res.status(409).json({ error: 'No beat grid backfill is running.' });
+  return res.json(beatGridStatus());
+});
+
+router.post('/library/beat-grids/cancel', requireAdmin, (_req, res) => {
+  stopBeatGridBackfill();
+  return res.json(beatGridStatus());
+});
+
+// Explicit whole-recording preparation. Uses the installed analyzer and a
+// single in-flight grid request, independent of the normal tagging pass.
+router.post('/library/track/:id/beat-grid', requireAdmin, async (req, res) => {
+  const device = req.query.device ?? 'auto';
+  if (device !== 'auto' && device !== 'cpu' && device !== 'gpu') {
+    return res.status(400).json({ error: 'device must be auto, cpu or gpu' });
+  }
+  try {
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Whole-track beat grid: preparing ${name}`);
+    const result = await prepareWholeBeatGrid(id, device);
+    queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+      result.outcome === 'measured' || result.outcome === 'reused'
+        ? `Whole-track beat grid ${result.grid.status} for ${name}${'device' in result && result.device ? ` (${result.device})` : ''}`
+        : `Whole-track beat grid ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
+    const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
+    return res.status(status[result.outcome]).json(result);
+  } catch {
+    return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare the beat grid.' });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-cues', requireAdmin, async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const track = library.get(id);
+    const name = track ? [track.title, track.artist].filter(Boolean).join(' — ') : id;
+    queue.log('analyze', `Stem Beats cues: preparing ${name}`);
+    const result = await prepareStemBeatsCues(id);
+    if (result.outcome === 'measured' || result.outcome === 'reused') {
+      queue.log('analyze', result.cues.incoming.length || result.cues.outgoing.length
+        ? `Stem Beats cues ready for ${name} (${result.cues.incoming.length} incoming, ${result.cues.outgoing.length} outgoing)`
+        : `Stem Beats cue scan found no cues for ${name}`);
+    } else {
+      queue.log(result.outcome === 'failed' || result.outcome === 'unavailable' ? 'warn' : 'analyze',
+        `Stem Beats cue prep ${result.outcome} for ${name}${'reason' in result ? `: ${result.reason}` : ''}`);
+    }
+    const status = { measured: 200, reused: 200, missing: 404, unavailable: 503, conflict: 409, failed: 502 };
+    return res.status(status[result.outcome]).json(result);
+  } catch {
+    return res.status(502).json({ outcome: 'failed', reason: 'Could not prepare Stem Beats cues.' });
+  }
+});
+
+router.get('/library/track/:id/stem-beats-pair/:incomingId', requireAdmin, async (req, res) => {
+  return res.json(planStemBeatsPair(String(req.params.id), String(req.params.incomingId)));
+});
+
+// Exercise the exact windows before the live renderer consumes them.
+router.post('/library/track/:id/stem-beats-pair/:incomingId/extract', requireAdmin, async (req, res) => {
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const result = await withStemBeatsWindows(plan, Date.now() + 240_000,
+      async ({ outgoing, incoming }) => ({
+        outcome: 'extracted',
+        outgoingSamples: outgoing.endSample - outgoing.startSample,
+        incomingSamples: incoming.endSample - incoming.startSample,
+        model: outgoing.model,
+      }));
+    return res.json(result);
+  } catch (error) {
+    return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+  }
+});
+
+router.post('/library/track/:id/stem-beats-pair/:incomingId/audition', requireAdmin, async (req, res) => {
+  const plan = planStemBeatsPair(String(req.params.id), String(req.params.incomingId));
+  if (plan.outcome !== 'ready') return res.status(409).json(plan);
+  try {
+    const deadlineMs = Date.now() + 240_000;
+    await withStemBeatsWindows(plan, deadlineMs, async ({ outgoing, incoming }) => {
+      const destination = path.join(path.dirname(outgoing.directory), 'audition.wav');
+      const answer = await requestStemBeatsAudition({
+        timing: plan.timing,
+        mix_style: plan.style,
+        brightness: plan.brightness,
+        outgoing, incoming, output: destination,
+      }, deadlineMs);
+      const clip = answer?.data?.stem_beats_audition as { path?: unknown; clip_sec?: unknown } | undefined;
+      if (answer?.status !== 'ok' || clip?.path !== destination || typeof clip.clip_sec !== 'number') {
+        throw new Error(answer?.reason ?? 'Stem Beats audition render failed.');
+      }
+      res.type('audio/wav');
+      res.setHeader('Cache-Control', 'no-store');
+      await pipeline(createReadStream(destination), res);
+    });
+  } catch (error) {
+    if (!res.headersSent) return res.status(502).json({ outcome: 'failed', reason: (error as Error).message });
+    res.destroy(error as Error);
+  }
+});
 
 // `cursor` is an opaque base64 of `albumOffset:songIndexInAlbum`; nextCursor is
 // null only at the end of the walk. A page that spends its scan budget before
@@ -142,6 +395,32 @@ router.post('/library/coverage/refresh', requireAdmin, async (_req, res) => {
   }
 });
 
+// The tracks behind the "Needs you" count, as an RFC4180 attachment
+// (library-overview.exportAttentionCsv; the Era albums have their own CSV).
+router.get('/library/attention/csv', requireAdmin, (_req, res) => {
+  try {
+    const csv = exportAttentionCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="needs-you-tracks.csv"');
+    res.send(csv);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The stale-vector notice's action (#2313): mark the vectors whose Sound: line
+// carries mood words a relabel-all moved, so the next tag run (or an Analyse run
+// that re-embeds) rebuilds just those. Marking only: nothing is embedded here.
+router.post('/library/vectors/mark-stale-sound', requireAdmin, async (_req, res) => {
+  try {
+    const marked = db.markForgottenSoundVectorsDirty();
+    coverage.countVectors();
+    res.json({ ok: true, marked, coverage: await coverage.get() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Tracks acoustic analysis threw on, worst and most recent first. `excluded`
 // counts the ones that have left every analysis scope (#1300).
 router.get('/library/analysis-failures', requireAdmin, (req, res) => {
@@ -225,8 +504,10 @@ router.post('/library/analyze', requireAdmin, (req, res) => {
 router.post('/library/reconcile', requireAdmin, (req, res) => {
   if (tagger.running) return res.status(409).json({ error: 'a tagger/analyzer run is already active', tagger });
   startReconcile({
-    confirmReplaced: req.body?.confirmReplaced === true,
-    acceptReplaced: req.body?.acceptReplaced === true,
+    confirmReplaced: parseReplacedAnswer(req.body?.confirmReplaced),
+    acceptReplaced: parseReplacedAnswer(req.body?.acceptReplaced),
+    // Remove the rows a walk held back (a mass removal, music/prune-policy.ts).
+    confirmPrune: req.body?.confirmPrune === true,
   });
   res.json({ ok: true, tagger });
 });
@@ -249,8 +530,9 @@ router.post('/library/reset', requireAdmin, async (_req, res) => {
 });
 
 // Single-track refresh through the bulk pipeline: resolve metadata (body wins)
-// → refresh enrichment → re-embed → tagBatch([song]). Always the LLM, never
-// propagation; the enrichment/embedding steps are best-effort.
+// → refresh enrichment → re-embed → tagBatch. Always the LLM, never
+// propagation; the enrichment/embedding steps are best-effort. An answer with no
+// usable mood comes back `untaggable: true` and leaves the track untagged.
 router.post('/library/retag', requireAdmin, async (req, res) => {
   const id = req.body?.id;
   if (!id || typeof id !== 'string') return res.status(400).json({ error: 'id is required' });
@@ -281,17 +563,28 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
       genres: subsonic.songGenres(song),
     });
 
-    let lastfmTags: string[] | null = null;
+    // Seed from the row: a retag that fetches nothing, or is answered with
+    // nothing, leaves the stored list alone. Only tags replace it, by the bulk
+    // pass's rules: recordLastfmTrackTags with track tags on, listAfterArtistLookup
+    // with them off (#2295).
+    let lastfmTags: string[] | null = db.getTrack(id)?.lastfmTags ?? null;
     let lyricExcerpt: string | null = null;
     if (lastfmEnabled && song.artist) {
       try {
         // Same source as the bulk tagger: direct Last.fm when a key is present,
         // else Navidrome's getArtistInfo2 (#532). With track tags on, the same
         // merge and the same write as its track pass: the upsert below then sees
-        // an unchanged list and leaves the stamp alone.
-        lastfmTags = trackTagsOn
-          ? db.recordLastfmTrackTags(id, await lastfm.getMergedTags(song.artist, song.title, { count: 10 }))
-          : await lastfm.getArtistTags(song.artist, { count: 10 });
+        // an unchanged list and leaves the stamp alone. A key Last.fm refuses is
+        // said once, in the bulk run's words, and the second lookup isn't sent. A
+        // key refused earlier in the process sends nothing, and the click still
+        // says why.
+        const gate = lastfm.createLastfmKeyGate((refusal, remembered) =>
+          queue.log('warn', `/library/retag ${id}: ${lastfmKeySkippedLine(refusal, remembered)}`));
+        if (trackTagsOn) {
+          lastfmTags = db.recordLastfmTrackTags(id, await lastfm.getMergedTags(song.artist, song.title, { count: 10, gate }));
+        } else {
+          lastfmTags = listAfterArtistLookup(lastfmTags, await lastfm.getArtistTags(song.artist, { count: 10, gate }));
+        }
       } catch (err) {
         queue.log('warn', `/library/retag enrich(lastfm) ${id}: ${err.message}`);
       }
@@ -305,10 +598,26 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
       }
     }
     if (lastfmEnabled || lyricsEnabled) {
-      db.upsertTrackEnrichment(id, {
-        lastfmTags: lastfmTags && lastfmTags.length ? lastfmTags : null,
-        lyricExcerpt,
-      });
+      db.upsertTrackEnrichment(id, { lastfmTags, lyricExcerpt });
+    }
+
+    // 2a. The album's Discogs genres and styles (opt-in), asked again: the
+    // bulk pass's lookup and write, for every track of the album, since the
+    // answer is the album's. A failure keeps what the rows hold.
+    if (discogsTagsEnabled(enrichCfg)) {
+      try {
+        const rows = db.discogsAlbumRows();
+        const self = rows.find((r) => r.id === id);
+        const search = self ? albumSearchFor(self) : null;
+        if (self && search) {
+          const key = discogsAlbumKey(self);
+          const answer = await answerDiscogsAlbum(discogsAlbumJob(key, search, rows.filter((r) => discogsAlbumKey(r) === key)));
+          for (const w of answer.writes) db.recordDiscogsTags(w.ids, { tags: w.tags, ref: w.ref, via: w.via });
+          if (answer.error) queue.log('warn', `/library/retag enrich(discogs) ${id}: ${answer.error.reason}`);
+        }
+      } catch (err) {
+        queue.log('warn', `/library/retag enrich(discogs) ${id}: ${err.message}`);
+      }
     }
 
     // 2b. Refresh the original-year resolution (best-effort, #842). Retag counts as
@@ -317,25 +626,30 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
       try {
         const t = db.getTrack(id);
         if (t && musicbrainz.needsOriginalYearLookup(t, true)) {
-          const year = await musicbrainz.lookupOriginalYear({
+          const outcome = await lookupOriginalYearAnySource({
             title: song.title,
             artist: song.artist,
             mbid: song.musicBrainzId || null,
             year: Number(song.year) || null,
           });
-          db.setOriginalYear(id, year);
+          db.recordOriginalYearOutcome(id, outcome);
+          if (outcome.kind === 'error') queue.log('warn', `/library/retag enrich(originalYear) ${id}: ${outcome.reason}`);
         }
       } catch (err) {
         queue.log('warn', `/library/retag enrich(originalYear) ${id}: ${err.message}`);
       }
     }
 
+    // The stored row as the steps above left it (enrichment, original year), for
+    // the embed and the tagger alike. Retag measures nothing, so its acoustics
+    // are what the analyzer last wrote.
+    const rec = db.getTrack(id);
+
     // 3. Re-embed (best-effort).
     if (embedCfg.enabled !== false && embeddings.isAvailable()) {
       try {
         // Same acoustics + era inputs as the bulk path (#1246): this must
         // produce the SAME text phaseEmbed would, or the track drifts in KNN space.
-        const rec = db.getTrack(id);
         const eraYear = resolveEraYear(
           rec?.year ?? song.year, rec?.originalYear ?? null, rec?.yearUntrusted ?? null,
         );
@@ -364,21 +678,35 @@ router.post('/library/retag', requireAdmin, async (req, res) => {
       }
     }
 
-    const [{ moods, energy }] = await tagBatch([song]);
-    library.set(id, {
-      title: song.title,
-      artist: song.artist,
-      album: song.album,
-      year: song.year,
-      genres: subsonic.songGenres(song),
-      moods,
-      energy,
+    // 4. Tag, always through the LLM: an operator press skips the bulk run's
+    // untaggable memory. The input and the write are the bulk path's own
+    // (tagInputFor, recordTagAnswer), so the model hears the same evidence
+    // (#2281), an empty answer is left untagged and marked here too, never saved
+    // as a tag (#2283), an answer with no energy is not saved at all (#2488),
+    // and the measured stamp is the same one. Step 1 wrote the
+    // row this input is built from.
+    if (!rec) return res.status(404).json({ error: 'track metadata not found' });
+    const input = tagInputFor(rec);
+    const [result] = await tagBatch([input]);
+    const outcome = recordTagAnswer(id, input, result, {
       source: 'llm',
-      promptHash: promptVocabHash(TAGGER_CONTRACT_VERSION),
-      model: activeModelLabel(),
+      promptHash: tagPromptStamp(),
+      model: tagModelLabel(),
     });
+    if (outcome === 'untaggable') {
+      queue.log(
+        'info',
+        `/library/retag ${id}: untaggable (${result.offVocab ? 'every mood was outside the vocabulary' : "the model couldn't tell"}), left untagged`,
+      );
+      return res.json({ id, moods: [], energy: null, untaggable: true });
+    }
+    if (outcome === 'no-energy') {
+      // Moods but no energy (#2488): nothing saved, the stored tags stand.
+      queue.log('warn', `/library/retag ${id}: the model named moods but no energy, nothing saved`);
+      return res.status(502).json({ error: 'the model named moods but no energy · nothing saved, try again' });
+    }
     const tagged = library.get(id);
-    res.json({ id, moods, energy, taggedAt: tagged?.taggedAt });
+    res.json({ id, moods: result.moods, energy: result.energy, taggedAt: tagged?.taggedAt });
   } catch (err) {
     queue.log('error', `/library/retag failed: ${err.message}`);
     res.status(500).json({ error: err.message });

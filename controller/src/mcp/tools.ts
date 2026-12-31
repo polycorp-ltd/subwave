@@ -10,7 +10,7 @@ import { z } from "zod";
 import { SubwaveError, type RequestStatus, type SubwaveClient } from "./client.js";
 // Zod-only module, so it resolves in the standalone stdio server's build too.
 import { REQUEST_NAME_MAX, REQUEST_TEXT_MAX } from "../schemas/request.js";
-import { skipBodyShape } from "../schemas/dj.js";
+import { DJ_SEGMENT_TYPES, skipBodyShape } from "../schemas/dj.js";
 
 /** Render any value as a text content block. */
 function text(value: unknown): { type: "text"; text: string } {
@@ -71,6 +71,19 @@ function output<T extends z.ZodRawShape>(shape: T) {
 }
 
 /** Shared output shape for the request tools — mirrors GET /request/:id. */
+// `before` on the say, segment and skill tools (POST /dj/say, /dj/segment,
+// /dj/skill), and the `placed` answer each gives with it.
+const PLACE_BEFORE = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    "Optional: a queued track's qid (from subwave_queue's upcoming rows). The words are " +
+      "written and voiced now and wait in the queue, airing at the change into that track. " +
+      "Omit to air now.",
+  );
+const PLACED_OUTPUT = z.object({ id: z.string(), before: z.string(), durationSec: z.number() });
+
 const REQUEST_OUTPUT = {
   requestId: z.string(),
   status: z.string().describe("'pending' | 'resolved' | 'failed' | 'unknown'"),
@@ -108,9 +121,6 @@ export function registerSubwaveTools(
 ): void {
   const pollBudgetMs = options.requestPollBudgetMs ?? DEFAULT_REQUEST_POLL_BUDGET_MS;
   const pollBudgetLabel = `~${Math.round(pollBudgetMs / 1000)}s`;
-  // -------------------------------------------------------------------------
-  // subwave_health — is the station up?
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_health",
     {
@@ -133,9 +143,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_now_playing — what's on-air right now
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_now_playing",
     {
@@ -155,9 +162,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_station_state — queue, history, booth log
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_station_state",
     {
@@ -179,9 +183,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_schedule — shows, personas, weekly grid
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_schedule",
     {
@@ -201,9 +202,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_session — the DJ's live session transcript
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_session",
     {
@@ -223,9 +221,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_request_song — ask the AI DJ to play something
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_request_song",
     {
@@ -279,9 +274,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_request_status — poll an earlier request's outcome
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_request_status",
     {
@@ -306,9 +298,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_search_library — deterministic library search (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_search_library",
     {
@@ -330,9 +319,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_similar_tracks — CLAP "sounds like this" neighbours (station gate)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_similar_tracks",
     {
@@ -379,9 +365,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_queue_track — queue an exact track (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_queue_track",
     {
@@ -421,9 +404,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_queue_block — queue a whole album / artist block (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_queue_block",
     {
@@ -494,9 +474,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_skip_track — force-end the current track (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_skip_track",
     {
@@ -506,7 +483,8 @@ export function registerSubwaveTools(
         "override, since every listener hears the same broadcast. ADMIN endpoint. Use " +
         "sparingly and deliberately; there is intentionally no listener-facing skip. " +
         "Pass `expectId` to skip only a specific track: if it has already ended, or a " +
-        "jingle, bed or pause-and-talk break is on air instead, nothing is skipped.",
+        "jingle, bed or pause-and-talk break is on air instead, nothing is skipped. With " +
+        "or without it, a paused programme (nobody listening, or off air) refuses the skip.",
       inputSchema: {
         expectId: skipBodyShape.expectId.describe(
           "Optional. The subsonic_id of the track you mean to skip, from subwave_now_playing. " +
@@ -540,9 +518,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_dj_announce — put a spoken update on-air (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_dj_announce",
     {
@@ -582,6 +557,7 @@ export function registerSubwaveTools(
               "(defaults available on most stations: airhorn, record-scratch, applause, " +
               "whoosh, drum-roll). Omit for voice only.",
           ),
+        before: PLACE_BEFORE,
       },
       outputSchema: output({
         ok: z.boolean(),
@@ -589,24 +565,23 @@ export function registerSubwaveTools(
         kind: z.string(),
         spoken: z.string(),
         sfx: z.string().nullable().optional(),
+        placed: PLACED_OUTPUT.optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    ({ message, mode, placement, sfx }) =>
+    ({ message, mode, placement, sfx, before }) =>
       run(async () => {
         const kind = placement === "over-track" ? "link" : "dj-speak";
-        const result = await client.djSay(message, mode, kind, sfx);
+        const result = await client.djSay(message, mode, kind, sfx, before);
         const stinger = result.sfx ? ` with '${result.sfx}' stinger` : "";
+        const when = result.placed ? `Placed before queued row ${result.placed.before}` : "On-air now";
         return {
-          content: [text(`On-air now (${result.mode}/${result.kind}${stinger}): "${result.spoken}"`)],
+          content: [text(`${when} (${result.mode}/${result.kind}${stinger}): "${result.spoken}"`)],
           structuredContent: { ...result },
         };
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_dj_segment — fire a scripted voice segment (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_dj_segment",
     {
@@ -622,33 +597,30 @@ export function registerSubwaveTools(
         "segment (weather, news, …), use subwave_run_skill.",
       inputSchema: {
         type: z
-          .enum([
-            "station-id",
-            "hourly",
-            "link",
-            "banter",
-            "programme-intro",
-            "programme-feature",
-            "programme-outro",
-          ])
-          .describe("Which scripted segment to fire."),
+          .enum(DJ_SEGMENT_TYPES)
+          .describe("Which scripted segment to fire. With `before`, only 'station-id' and 'programme-feature'."),
+        before: PLACE_BEFORE,
       },
-      outputSchema: output({ ok: z.boolean(), type: z.string(), spoken: z.string() }),
+      outputSchema: output({
+        ok: z.boolean(),
+        type: z.string(),
+        spoken: z.string(),
+        placed: PLACED_OUTPUT.optional(),
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    ({ type }) =>
+    ({ type, before }) =>
       run(async () => {
-        const result = await client.djSegment(type);
+        const result = await client.djSegment(type, before);
         return {
-          content: [text(`Fired '${result.type}' segment. On-air: "${result.spoken}"`)],
+          content: [text(result.placed
+            ? `Placed '${result.type}' segment before queued row ${result.placed.before}: "${result.spoken}"`
+            : `Fired '${result.type}' segment. On-air: "${result.spoken}"`)],
           structuredContent: { ...result },
         };
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_list_skills — the skill catalogue (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_list_skills",
     {
@@ -668,9 +640,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_run_skill — run a named skill segment now (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_run_skill",
     {
@@ -684,21 +653,25 @@ export function registerSubwaveTools(
         "subwave_list_skills.",
       inputSchema: {
         name: z.string().min(1).describe("Skill name from subwave_list_skills, e.g. 'weather'."),
+        before: PLACE_BEFORE,
       },
       outputSchema: output({
         ok: z.boolean(),
         name: z.string(),
         spoken: z.string().nullable(),
+        placed: PLACED_OUTPUT.nullable().optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    ({ name }) =>
+    ({ name, before }) =>
       run(async () => {
-        const result = await client.runSkill(name);
+        const result = await client.runSkill(name, before);
         return {
           content: [
             text(
-              result.spoken
+              result.placed
+                ? `Placed skill '${result.name}' before queued row ${result.placed.before}: "${result.spoken}"`
+                : result.spoken
                 ? `Ran skill '${result.name}'. On-air: "${result.spoken}"`
                 : `Ran skill '${result.name}' — it chose to stay silent this time.`,
             ),
@@ -708,9 +681,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_list_sfx — the sound-effects library (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_list_sfx",
     {
@@ -729,9 +699,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_play_sfx — fire a sound effect on-air (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_play_sfx",
     {
@@ -761,9 +728,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_list_jingles — the jingle library (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_list_jingles",
     {
@@ -783,9 +747,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_play_jingle — air a jingle at the next safe boundary (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_play_jingle",
     {
@@ -820,9 +781,6 @@ export function registerSubwaveTools(
       }),
   );
 
-  // -------------------------------------------------------------------------
-  // subwave_refresh_playlist — rebuild the fallback auto-playlist (admin)
-  // -------------------------------------------------------------------------
   server.registerTool(
     "subwave_refresh_playlist",
     {

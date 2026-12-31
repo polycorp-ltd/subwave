@@ -60,7 +60,28 @@ const defaultOwnershipRegistry = [
   {
     file: 'dash/queries.ts', function: 'fetchTakeoverWindow',
     reads: [{ callee: 'adminJson', method: 'GET', path: '/schedule/next-change', signal: 'signal' }],
-    consumers: [{ file: 'dash/TakeoverCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+    consumers: [
+      { file: 'dash/TakeoverCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+      { file: 'dash/SteerCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+    ],
+  },
+  {
+    file: 'dash/queries.ts', function: 'fetchStationMode',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/dj/mode', signal: 'signal' }],
+    consumers: [{ file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
+    file: 'dash/queries.ts', function: 'fetchSeam',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/dj/seam', signal: 'signal' }],
+    consumers: [{ file: 'dash/SeamCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
+  },
+  {
+    file: 'dash/queries.ts', function: 'fetchSteer',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/steer', signal: 'signal' }],
+    consumers: [
+      { file: 'dash/SteerCard.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+      { file: 'DashPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
+    ],
   },
   {
     file: 'dash/queries.ts', function: 'fetchNavidromeStatus',
@@ -79,7 +100,7 @@ const defaultOwnershipRegistry = [
   },
   {
     file: 'debug/queries.ts', function: 'fetchDebug',
-    reads: [{ callee: 'adminJson', method: 'GET', path: '/debug', signal: 'signal' }],
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/debug?have=${}', signal: 'signal' }],
     consumers: [{ file: 'DebugPanel.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
   {
@@ -92,6 +113,9 @@ const defaultOwnershipRegistry = [
     reads: [{ callee: 'adminJson', method: 'GET', path: '/playlists/${}', signal: 'signal' }],
     consumers: [
       { file: 'PlaylistBuilderPanel.tsx', owner: 'fetchQuery', property: 'queryFn', count: 2 },
+      { file: 'playlist-builder/Crate.tsx', owner: 'fetchQuery', property: 'queryFn', count: 1 },
+      { file: 'playlist-builder/queries.ts', owner: 'useAdminQuery', property: 'request', count: 1 },
+      { file: 'StemBeatsCueReadyList.tsx', owner: 'useAdminQuery', property: 'request', count: 1 },
     ],
   },
   {
@@ -108,6 +132,11 @@ const defaultOwnershipRegistry = [
       { file: 'themes-queries.ts', owner: 'useAdminQuery', property: 'request', count: 1 },
       { file: 'themes-queries.ts', owner: 'fetchQuery', property: 'queryFn', count: 1 },
     ],
+  },
+  {
+    file: 'library/queries.ts', function: 'fetchTrackPeaks',
+    reads: [{ callee: 'adminJson', method: 'GET', path: '/library/track/${}/peaks?n=${}', signal: 'signal' }],
+    consumers: [{ file: 'library/PreviewControls.tsx', owner: 'useAdminQuery', property: 'request', count: 1 }],
   },
 ];
 
@@ -170,19 +199,30 @@ const allowed = new Map([
   ['connect/Playground.tsx', new Map([
     ['operator-api-command', { callee: 'adminResponse', method: 'endpoint.method', path: /^relPath$/ }],
   ])],
+  ['library/EraReviewSection.tsx', new Map([
+    // Era review. The suspect-album listing as a one-shot CSV blob,
+    // like playback-failure-export next door; nothing cached reads it.
+    ['era-csv-export', {
+      callee: 'adminResponse',
+      method: 'GET',
+      path: /^\/library\/era\/csv$/,
+    }],
+  ])],
+  ['library/LibraryCounts.tsx', new Map([
+    // The tracks behind Needs you as a one-shot CSV blob, like era-csv-export;
+    // nothing cached reads it.
+    ['needs-you-csv-export', {
+      callee: 'adminResponse',
+      method: 'GET',
+      path: /^\/library\/attention\/csv$/,
+    }],
+  ])],
   ['library/useTaggerRunLog.ts', new Map([
     // One run's log file as a download, byte for byte; nothing cached reads it.
     ['tagger-log-download', {
       callee: 'adminResponse',
       method: 'GET',
       path: /^\/library\/tagger\/logs\/\$\{\}$/,
-    }],
-  ])],
-  ['personas/helpers.ts', new Map([
-    ['random-avatar-download', {
-      callee: 'nativeFetch',
-      method: 'GET',
-      path: /^https:\/\/api\.dicebear\.com\/9\.x\/\$\{\}\/png\?seed=\$\{\}&size=\$\{\}$/,
     }],
   ])],
   ['playlist-builder/generate.ts', new Map([
@@ -199,6 +239,10 @@ const allowed = new Map([
       method: 'GET',
       path: /^\/settings\/llm\/swap\/fit$/,
     }],
+  ])],
+  ['mixing-desk/NowPlayingWaveform.tsx', new Map([
+    // Waveform and rendered stem audio are loaded into WaveSurfer, then released.
+    ['now-playing-waveform-peaks', { callee: 'adminResponse', method: 'GET', path: /^endpoint$/ }],
   ])],
   ['settings/LibrarySection.tsx', new Map([
     ['locca-discovery-probe', {

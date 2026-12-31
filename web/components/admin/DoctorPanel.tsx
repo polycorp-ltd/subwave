@@ -1,13 +1,13 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCopyToClipboard } from 'usehooks-ts';
 import { useAdminAuth } from '../../lib/adminAuth';
 import { notify, errorMessage } from '../../lib/notify';
 import { Card, Btn, Pill } from './ui';
 import { ErrorState } from '@/components/ui/error-state';
-import BoothBuddy from '../BoothBuddy';
 import { ChevronDownIcon, Copy, RefreshCw, Send } from 'lucide-react';
 import { Task, TaskContent, TaskItem, TaskTrigger } from '../ai-elements/task';
 import { Shimmer } from '../ai-elements/shimmer';
@@ -15,14 +15,18 @@ import { Reasoning, ReasoningContent, ReasoningTrigger } from '../ai-elements/re
 import { MessageResponse } from '../ai-elements/message';
 import { adminResponse } from '../../lib/admin-query';
 import DoctorRig from './DoctorRig';
-import { EXPECTED_SECTIONS, sectionAnchor } from './doctor-rig';
-import { doctorPageMood } from './doctor-mood';
+import DoctorStage from './DoctorStage';
+import { EXPECTED_SECTIONS, fixFirstPart, rigStates, sectionAnchor, type RigPartId } from './doctor-rig';
+import type { DoctorTalk } from './doctor-lines';
 import {
   doctorKeys,
   finishReport,
+  useDoctorDismissMutation,
   useDoctorFixMutation,
   useDoctorLastQuery,
+  useDoctorRestoreMutation,
   useDoctorReviewMutation,
+  type DoctorFinding,
   type DoctorFixAction,
   type DoctorFixId,
   type DoctorLast,
@@ -50,9 +54,20 @@ const HQ_ISSUES_NEW = 'https://github.com/perminder-klair/subwave/issues/new';
 // silently truncates — stay well under and fall back to the clipboard.
 const HQ_URL_LIMIT = 7000;
 
+// One dismissal names one exact warning (section, label and detail), matching
+// the controller's key, so two warnings sharing a label are told apart.
+function dismissalKey(section: string, label: string, detail?: string): string {
+  return JSON.stringify([section, label, detail ?? '']);
+}
+
 function tallyCounts(sections: DoctorSection[]): DoctorReport['counts'] {
   const c = { ok: 0, warn: 0, fail: 0, skip: 0 };
-  for (const s of sections) for (const f of s.findings) c[f.status]++;
+  for (const s of sections) {
+    for (const f of s.findings) {
+      if (f.dismissed) continue;
+      c[f.status]++;
+    }
+  }
   return c;
 }
 
@@ -77,18 +92,32 @@ export default function DoctorPanel() {
   const [running, setRunning] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [busyFix, setBusyFix] = useState<string | null>(null);
+  const [busyDismiss, setBusyDismiss] = useState<string | null>(null);
+  const [showDismissed, setShowDismissed] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const ready = hydrated && !needsAuth;
   const lastQuery = useDoctorLastQuery(adminFetch, ready);
   const reviewMutation = useDoctorReviewMutation(adminFetch);
   const fixMutation = useDoctorFixMutation(adminFetch);
+  const dismissMutation = useDoctorDismissMutation(adminFetch);
+  const restoreMutation = useDoctorRestoreMutation(adminFetch);
   const cached = lastQuery.data ?? { report: null, review: null };
   const [inFlightReport, setInFlightReport] = useState<DoctorReport | null>(null);
   const report = inFlightReport ?? cached.report;
   const review = cached.review;
   // Suppresses the intro hero flashing before a cached report loads in.
   const hydrating = lastQuery.isPending;
+
+  const dismissedFindings = useMemo(() => {
+    const out: Array<{ section: string; finding: DoctorFinding }> = [];
+    report?.sections.forEach((sec) => {
+      sec.findings.forEach((f) => {
+        if (f.dismissed) out.push({ section: sec.name, finding: f });
+      });
+    });
+    return out;
+  }, [report]);
 
   // Fix actions present in the current report. A fixId not in this map is never
   // surfaced as a button.
@@ -225,6 +254,30 @@ export default function DoctorPanel() {
     }
   };
 
+  const dismissFinding = async (section: string, label: string, detail?: string) => {
+    setBusyDismiss(dismissalKey(section, label, detail));
+    try {
+      await dismissMutation.mutateAsync({ section, label, detail });
+      notify.ok(`dismissed warning: ${label}`);
+    } catch (e) {
+      notify.err(`dismiss failed: ${errorMessage(e)}`);
+    } finally {
+      setBusyDismiss(null);
+    }
+  };
+
+  const restoreFinding = async (section?: string, label?: string, detail?: string) => {
+    setBusyDismiss(section && label ? dismissalKey(section, label, detail) : '__all__');
+    try {
+      await restoreMutation.mutateAsync(section && label ? { section, label, detail } : {});
+      notify.ok(label ? `restored warning: ${label}` : 'restored all dismissed warnings');
+    } catch (e) {
+      notify.err(`restore failed: ${errorMessage(e)}`);
+    } finally {
+      setBusyDismiss(null);
+    }
+  };
+
   // The browser's own reason (NotAllowedError and friends) isn't actionable to
   // an operator and useCopyToClipboard console.warns it for anyone debugging,
   // so the toast just reports the failure.
@@ -262,75 +315,94 @@ export default function DoctorPanel() {
     window.open(full, '_blank', 'noopener,noreferrer');
   };
 
+  // The top bar's "Run the levels" lands here with ?run=1. The flag is dropped
+  // from the URL first, so a reload or the back button doesn't run it again.
+  const router = useRouter();
+  const askedToRun = useSearchParams().get('run') === '1';
+  const autoRan = useRef(false);
+  useEffect(() => {
+    if (!askedToRun) {
+      autoRan.current = false;
+      return;
+    }
+    if (!ready || hydrating || autoRan.current) return;
+    autoRan.current = true;
+    router.replace('/admin/doctor');
+    if (!running && !reviewing) void letsGo();
+  });
+
   // The page's one DJ Doc. The intro and the health card never render together,
   // so whichever is up carries it through the run, the review and the verdict.
-  const mood = doctorPageMood({
+  const [pointed, setPointed] = useState<RigPartId | null>(null);
+  const states = rigStates(report, running);
+  const talk: DoctorTalk = {
     running,
     reviewing,
     fixing: busyFix !== null,
     failed: err !== null,
     report,
     review,
-  });
+    states,
+    first: fixFirstPart(report, review, states),
+    pointed,
+  };
 
   return (
     <div className="mx-auto max-w-[1100px] px-0 py-8 sm:px-7">
       {ready && !hydrating && !report && (
         <Card title="DJ Doc" sub="booth's open">
           <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,28rem)]">
-            <div className="flex items-start gap-4">
-              <BoothBuddy mood={mood} size={64} />
-              <div className="min-w-0 flex-1">
-                <p className="text-[15px] leading-[1.65]">
-                  Yo — DJ Doc here, resident engineer for this station. I sit in the booth and listen to
-                  the whole rig like it&apos;s a record: is the low end clean, is anything clipping, is the
-                  mix on air or dropping out?
-                </p>
-                <p className="mt-3 text-[13px] tracking-[0.14em] text-muted uppercase">Here&apos;s what I run the levels on</p>
-                <ul className="mt-2 flex flex-col gap-2 text-[14px] leading-[1.5]">
-                  <li>
-                    <span className="font-bold">The brain</span>{' '}
-                    <span className="text-muted">— your LLM DJ: reachable, quick enough, dialed to the right settings.</span>
-                  </li>
-                  <li>
-                    <span className="font-bold">The crate</span>{' '}
-                    <span className="text-muted">— Navidrome + your mood tags: connected, and stocked so the picks aren&apos;t blind.</span>
-                  </li>
-                  <li>
-                    <span className="font-bold">The mix</span>{' '}
-                    <span className="text-muted">— Liquidsoap &amp; Icecast: on air, clean signal, listeners served.</span>
-                  </li>
-                  <li>
-                    <span className="font-bold">The voice</span>{' '}
-                    <span className="text-muted">— your TTS engine, and whether it actually fits the machine you&apos;re running on.</span>
-                  </li>
-                  <li>
-                    <span className="font-bold">The extras</span>{' '}
-                    <span className="text-muted">— web search for artist news, your hardware&apos;s muscle, and your backups.</span>
-                  </li>
-                </ul>
-                <p className="mt-4 text-[14px] leading-[1.6]">
-                  Hit <span className="font-bold">Let&apos;s go</span> and I&apos;ll run the levels on all of it,
-                  then tell you straight what&apos;s clean, what&apos;s muddy, and the one thing to fix first. No fluff.
-                </p>
-                <div className="mt-5 flex flex-wrap items-center gap-3">
-                  <Btn
-                    tone="accent"
-                    lg
-                    onClick={letsGo}
-                    disabled={running || reviewing}
-                    className="px-9 py-3.5 text-[13px]"
-                  >
-                    {running ? 'Running the levels…' : reviewing ? 'DJ Doc is listening…' : "Let's go"}
-                  </Btn>
-                  <span className="text-[12px] leading-[1.5] text-muted">
-                    Runs the full check and gets DJ Doc&apos;s read in one go.
-                  </span>
-                </div>
-                {err && <ErrorState error={err} onRetry={run} />}
+            <div className="min-w-0">
+              <DoctorStage talk={talk} className="mb-4" />
+              <p className="text-[15px] leading-[1.65]">
+                Yo — DJ Doc here, resident engineer for this station. I sit in the booth and listen to
+                the whole rig like it&apos;s a record: is the low end clean, is anything clipping, is the
+                mix on air or dropping out?
+              </p>
+              <p className="mt-3 text-[14px] leading-[1.6]">
+                Hit <span className="font-bold">Let&apos;s go</span> and I&apos;ll run the levels on all of it,
+                then tell you straight what&apos;s clean, what&apos;s muddy, and the one thing to fix first. No fluff.
+              </p>
+              <div className="mt-5 flex flex-wrap items-center gap-3">
+                <Btn
+                  tone="accent"
+                  lg
+                  onClick={letsGo}
+                  disabled={running || reviewing}
+                  className="px-9 py-3.5 text-[13px]"
+                >
+                  {running ? 'Running the levels…' : reviewing ? 'DJ Doc is listening…' : "Let's go"}
+                </Btn>
+                <span className="text-[12px] leading-[1.5] text-muted">
+                  Runs the full check and gets DJ Doc&apos;s read in one go.
+                </span>
               </div>
+              {err && <ErrorState error={err} onRetry={run} />}
+              <p className="mt-6 text-[13px] tracking-[0.14em] text-muted uppercase">Here&apos;s what I run the levels on</p>
+              <ul className="mt-2 flex flex-col gap-2 text-[14px] leading-[1.5]">
+                <li>
+                  <span className="font-bold">The brain</span>{' '}
+                  <span className="text-muted">— your LLM DJ: reachable, quick enough, dialed to the right settings.</span>
+                </li>
+                <li>
+                  <span className="font-bold">The crate</span>{' '}
+                  <span className="text-muted">— Navidrome + your mood tags: connected, and stocked so the picks aren&apos;t blind.</span>
+                </li>
+                <li>
+                  <span className="font-bold">The mix</span>{' '}
+                  <span className="text-muted">— Liquidsoap &amp; Icecast: on air, clean signal, listeners served.</span>
+                </li>
+                <li>
+                  <span className="font-bold">The voice</span>{' '}
+                  <span className="text-muted">— your TTS engine, and whether it actually fits the machine you&apos;re running on.</span>
+                </li>
+                <li>
+                  <span className="font-bold">The extras</span>{' '}
+                  <span className="text-muted">— web search for artist news, your hardware&apos;s muscle, and your backups.</span>
+                </li>
+              </ul>
             </div>
-            <DoctorRig report={null} review={null} running={false} className="mx-auto w-full max-w-[28rem] lg:mt-2" />
+            <DoctorRig report={null} review={null} running={false} onPoint={setPointed} className="mx-auto w-full max-w-[28rem] lg:mt-2" />
           </div>
         </Card>
       )}
@@ -354,7 +426,7 @@ export default function DoctorPanel() {
         >
           <div className="grid items-center gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,28rem)]">
             <div className="min-w-0">
-              <BoothBuddy mood={mood} size={64} />
+              <DoctorStage talk={talk} />
               <p className="mt-3 text-[14px] leading-[1.6] text-muted">
                 DJ Doc checks the LLM, Navidrome and your library, the broadcast chain, the voices,
                 web search, CPU, memory and storage. Anything with a safe fix gets a one-click button.
@@ -383,7 +455,7 @@ export default function DoctorPanel() {
               </div>
               {err && <ErrorState error={err} onRetry={run} />}
             </div>
-            <DoctorRig report={report} review={review} running={running} className="mx-auto w-full max-w-[28rem]" />
+            <DoctorRig report={report} review={review} running={running} onPoint={setPointed} className="mx-auto w-full max-w-[28rem]" />
           </div>
         </Card>
       )}
@@ -488,8 +560,9 @@ export default function DoctorPanel() {
         <Card className="mt-6" title="The rundown" sub={running ? 'running the levels…' : 'section by section'}>
           <div className="flex flex-col divide-y divide-[color:var(--separator-strong)]">
             {report.sections.map((sec) => {
-              const fails = sec.findings.filter((f) => f.status === 'fail').length;
-              const warns = sec.findings.filter((f) => f.status === 'warn').length;
+              const visibleFindings = sec.findings.filter((f) => !f.dismissed);
+              const fails = visibleFindings.filter((f) => f.status === 'fail').length;
+              const warns = visibleFindings.filter((f) => f.status === 'warn').length;
               return (
                 <Task key={sec.name} id={sectionAnchor(sec.name)} defaultOpen className="scroll-mt-20 py-2.5 first:pt-0 last:pb-0">
                   <TaskTrigger title={sec.name}>
@@ -508,30 +581,92 @@ export default function DoctorPanel() {
                     </div>
                   </TaskTrigger>
                   <TaskContent>
-                    {sec.findings.map((f, i) => (
-                      <TaskItem
-                        key={`${sec.name}-${f.label}-${i}`}
-                        className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[14px] text-ink"
-                      >
-                        <StatusPill status={f.status} />
-                        <span className="font-bold">{f.label}</span>
-                        {f.detail && (
-                          <span className="min-w-0 font-mono text-[12px] break-words text-muted">{f.detail}</span>
-                        )}
-                        {f.fix && (
-                          <span className="ml-auto">
-                            <Btn sm onClick={() => runFix(f.fix as DoctorFixAction)} disabled={busyFix === f.fix.id}>
-                              {busyFix === f.fix.id ? '…' : f.fix.label}
-                            </Btn>
-                          </span>
-                        )}
-                        {f.hint && <p className="w-full text-[12px] leading-[1.5] break-words text-muted">{f.hint}</p>}
-                      </TaskItem>
-                    ))}
+                    {visibleFindings.map((f, i) => {
+                      const dismissKey = dismissalKey(sec.name, f.label, f.detail);
+                      return (
+                        <TaskItem
+                          key={`${sec.name}-${f.label}-${i}`}
+                          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[14px] text-ink"
+                        >
+                          <StatusPill status={f.status} />
+                          <span className="font-bold">{f.label}</span>
+                          {f.detail && (
+                            <span className="min-w-0 font-mono text-[12px] break-words text-muted">{f.detail}</span>
+                          )}
+                          {(f.fix || (f.status === 'warn' && !running)) && (
+                            <span className="ml-auto flex items-center gap-2">
+                              {f.fix && (
+                                <Btn sm onClick={() => runFix(f.fix as DoctorFixAction)} disabled={busyFix === f.fix.id}>
+                                  {busyFix === f.fix.id ? '…' : f.fix.label}
+                                </Btn>
+                              )}
+                              {f.status === 'warn' && !running && (
+                                <Btn
+                                  sm
+                                  onClick={() => dismissFinding(sec.name, f.label, f.detail)}
+                                  disabled={busyDismiss === dismissKey}
+                                  title="Hide this warning from the active report and health badge"
+                                >
+                                  {busyDismiss === dismissKey ? '…' : 'Dismiss'}
+                                </Btn>
+                              )}
+                            </span>
+                          )}
+                          {f.hint && <p className="w-full text-[12px] leading-[1.5] break-words text-muted">{f.hint}</p>}
+                        </TaskItem>
+                      );
+                    })}
                   </TaskContent>
                 </Task>
               );
             })}
+            {dismissedFindings.length > 0 && !running && (
+              <div className="pt-3">
+                <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+                  <span>
+                    {dismissedFindings.length} dismissed {dismissedFindings.length === 1 ? 'warning' : 'warnings'}
+                  </span>
+                  <Btn sm onClick={() => setShowDismissed((v) => !v)}>
+                    {showDismissed ? 'Hide dismissed' : 'Show dismissed'}
+                  </Btn>
+                  <Btn
+                    sm
+                    onClick={() => restoreFinding()}
+                    disabled={busyDismiss === '__all__'}
+                  >
+                    {busyDismiss === '__all__' ? '…' : 'Restore all'}
+                  </Btn>
+                </div>
+                {showDismissed && (
+                  <ul className="mt-2.5 flex flex-col gap-2">
+                    {dismissedFindings.map(({ section, finding }, i) => {
+                      const key = dismissalKey(section, finding.label, finding.detail);
+                      return (
+                        <li
+                          key={`${key}-${i}`}
+                          className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted"
+                        >
+                          <span className="text-[10px] font-bold tracking-[0.14em] uppercase">{section}</span>
+                          <span className="font-bold text-ink">{finding.label}</span>
+                          {finding.detail && (
+                            <span className="min-w-0 font-mono text-[12px] break-words">{finding.detail}</span>
+                          )}
+                          <span className="ml-auto">
+                            <Btn
+                              sm
+                              onClick={() => restoreFinding(section, finding.label, finding.detail)}
+                              disabled={busyDismiss === key}
+                            >
+                              {busyDismiss === key ? '…' : 'Restore'}
+                            </Btn>
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
             {pendingSections.map((name, i) => (
               <div key={name} className="flex items-center py-2.5 last:pb-0">
                 <Shimmer
@@ -593,7 +728,8 @@ function toMarkdown(report: DoctorReport, review: DoctorReview | null): string {
     lines.push('| --- | --- | --- |');
     for (const f of sec.findings) {
       const detail = [f.detail, f.hint].filter((x): x is string => Boolean(x)).map(esc).join(' — ');
-      lines.push(`| ${f.status} | ${esc(f.label)} | ${detail} |`);
+      const status = f.dismissed ? `${f.status} (dismissed)` : f.status;
+      lines.push(`| ${status} | ${esc(f.label)} | ${detail} |`);
     }
   }
   if (review?.available) {

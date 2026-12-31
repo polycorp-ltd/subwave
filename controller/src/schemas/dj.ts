@@ -9,8 +9,9 @@
 // routes/dj.ts.
 import { z } from 'zod';
 
-/** What a block is a block OF. */
-export const QUEUE_BLOCK_KINDS = ['album', 'artist'] as const;
+/** What a block is a block OF. `playlist` (S2) is a Navidrome playlist by
+ *  id, queued in its own order or shuffled, up to the same cap. */
+export const QUEUE_BLOCK_KINDS = ['album', 'artist', 'playlist'] as const;
 export type QueueBlockKind = (typeof QUEUE_BLOCK_KINDS)[number];
 
 /**
@@ -69,7 +70,7 @@ const idField = z.string().trim().min(1).max(200);
  */
 export const queueBlockSchema = z
   .object({
-    kind: z.enum(QUEUE_BLOCK_KINDS, { message: "kind must be 'album' or 'artist'" }),
+    kind: z.enum(QUEUE_BLOCK_KINDS, { message: "kind must be 'album', 'artist' or 'playlist'" }),
     /** Any admin track row's id — the server resolves the album/artist off it. */
     trackId: idField.optional(),
     /** A pre-resolved album or artist id. */
@@ -95,12 +96,18 @@ export const queueBlockSchema = z
   })
   .refine((b) => !(b.kind === 'album' && b.limit != null), {
     message: 'limit is not valid for an album — a record is queued whole',
+  })
+  .refine((b) => !(b.kind === 'playlist' && !b.id), {
+    message: 'a playlist block takes id, the playlist\'s id',
+  })
+  .refine((b) => !(b.kind === 'playlist' && (b.trackId || b.artist)), {
+    message: 'trackId and artist are not valid for a playlist — a playlist block takes id',
   });
 
 export type QueueBlockBody = z.infer<typeof queueBlockSchema>;
 
 /**
- * Why a targeted skip skipped nothing (#2017), the `reason` of its 409.
+ * Why a skip skipped nothing (#2017), the `reason` of its 409.
  *
  *   * `track-changed` — now-playing no longer names the track the caller
  *     meant: it ended, during the commit wait or before the request arrived.
@@ -115,9 +122,53 @@ export type QueueBlockBody = z.infer<typeof queueBlockSchema>;
  *     mixer has since placed a bed or a pause-and-talk break after it.
  *     Neither rewrites now-playing, so the name is stale and a skip would cut
  *     the item, not the song.
+ *
+ * And why any skip, targeted or not, skipped nothing:
+ *
+ *   * `programme-paused` — the programme is frozen, idle-paused with nobody
+ *     listening or off air. The mixer would skip the silence it is serving, and
+ *     the track would still be there when the programme resumes.
  */
-export const SKIP_REFUSAL_REASONS = ['track-changed', 'jingle-on-air', 'bed-on-air', 'break-on-air'] as const;
+export const SKIP_REFUSAL_REASONS = ['track-changed', 'jingle-on-air', 'bed-on-air', 'break-on-air', 'programme-paused'] as const;
 export type SkipRefusalReason = (typeof SKIP_REFUSAL_REASONS)[number];
+
+/**
+ * The scripted segments `POST /dj/segment` fires on demand, defined once.
+ * Each one needs a runner (routes/dj.ts `SEGMENTS`), a public booth label
+ * (broadcast/operator-lines.ts) and a place in MCP's `subwave_dj_segment`
+ * enum, and all three are typed from this list, so a type added here without
+ * one of them does not compile (#2485).
+ */
+export const DJ_SEGMENT_TYPES = [
+  'station-id',
+  'hourly',
+  'link',
+  'banter',
+  'programme-intro',
+  'programme-feature',
+  'programme-outro',
+] as const;
+export type DjSegmentType = (typeof DJ_SEGMENT_TYPES)[number];
+
+export function isDjSegmentType(value: unknown): value is DjSegmentType {
+  return typeof value === 'string' && (DJ_SEGMENT_TYPES as readonly string[]).includes(value);
+}
+
+/**
+ * Why a press placed before a queued track was refused: `before` on
+ * `POST /dj/drop`, `/dj/say`, `/dj/segment` and `/dj/skill`, and the take-back
+ * `DELETE /dj/drop/:id` (broadcast/placed-line.ts). Sent as `reason`:
+ *   * `not-queued` (409) — no queued row has that qid (or, on a take-back, the
+ *     press is no longer in the queue);
+ *   * `airing` (409) — the change into that track has started;
+ *   * `break-armed` (409) — a pause-and-talk break is in the mixer behind the
+ *     row, so the bed ahead of it can't be resized;
+ *   * `mixer-busy` (503) — the mixer did not answer in time; try again;
+ *   * `not-placeable` (400) — a segment about the moment it is written in (a
+ *     time check, a link, banter, a programme intro or outro).
+ */
+export const PLACE_REFUSAL_REASONS = ['not-queued', 'airing', 'break-armed', 'mixer-busy', 'not-placeable'] as const;
+export type PlaceRefusalReason = (typeof PLACE_REFUSAL_REASONS)[number];
 
 /**
  * Body for `POST /dj/skip`.
@@ -138,3 +189,33 @@ export const skipBodySchema = z.preprocess(
 );
 
 export type SkipBody = z.infer<typeof skipBodySchema>;
+
+/**
+ * Fade out now (S7), `POST /dj/fade`: the skip's body, so `expectId` makes it
+ * a targeted fade refused once that track has gone. No length: the station
+ * decides it (broadcast/fade-policy.ts) and the answer reports it.
+ */
+export const fadeBodySchema = skipBodySchema;
+export type FadeBody = SkipBody;
+
+/**
+ * Why a fade faded nothing (the `reason` of its 409/503): the skip's own, and
+ *   * `ending`: the track ends on its own sooner than a fade would (it is
+ *     inside the fade plus its own crossfade);
+ *   * `already-fading`: a fade is running;
+ *   * `nothing-on-air`: the station has no track on air it knows of;
+ *   * `blend-queued`: a rendered stem-blend clip waits behind the track, and
+ *     it carries the track's own tail, so a fade would end in it at full level;
+ *   * `mixer-too-old`: the mixer has no `fade_out` (an older broadcast image).
+ */
+export const FADE_REFUSAL_REASONS = [...SKIP_REFUSAL_REASONS, 'ending', 'already-fading', 'nothing-on-air', 'blend-queued', 'mixer-too-old'] as const;
+export type FadeRefusalReason = (typeof FADE_REFUSAL_REASONS)[number];
+
+/**
+ * Why `POST /dj/speech/stop` stopped nothing (the `reason` of its 409/503):
+ *   * `no-speech`: nothing is being said;
+ *   * `programme-paused`: nobody is listening, or the station is off air;
+ *   * `mixer-too-old`: the mixer has no `speech_stop` (an older broadcast image).
+ */
+export const STOP_SPEECH_REFUSAL_REASONS = ['no-speech', 'programme-paused', 'mixer-too-old'] as const;
+export type StopSpeechRefusalReason = (typeof STOP_SPEECH_REFUSAL_REASONS)[number];

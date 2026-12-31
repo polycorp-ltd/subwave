@@ -79,6 +79,22 @@ await settings.update({ requests: { enabled: true, cooldownSec: 5, perIpHourlyCa
 assert.equal(checkRateLimit('10.0.0.1').ok, true);
 assert.equal(checkRateLimit('10.0.0.1').ok, false); // inside 5s cooldown
 
+// A replacement may reuse only the cooldown slot belonging to the request it
+// just cancelled. It stamps a fresh cooldown, so a later ordinary request is
+// still held back.
+const replacementIp = '10.0.0.77';
+assert.equal(checkRateLimit(replacementIp).ok, true);
+assert.equal(checkRateLimit(replacementIp).ok, false);
+assert.equal(checkRateLimit(replacementIp, { allowReplacement: true }).ok, true);
+assert.equal(checkRateLimit(replacementIp).ok, false);
+
+// The hourly budget remains hard when the cooldown is bypassed.
+const cappedReplacementIp = '10.0.0.78';
+await settings.update({ requests: { cooldownSec: 5, perIpHourlyCap: 1 } });
+assert.equal(checkRateLimit(cappedReplacementIp).ok, true);
+commitRateLimit(cappedReplacementIp);
+assert.equal(checkRateLimit(cappedReplacementIp, { allowReplacement: true }).ok, false);
+
 // Global bucket: 5 allowed across ANY ips, 6th refused with a retryAfter.
 for (let i = 0; i < 5; i++) {
   assert.equal(checkGlobalRateLimit().ok, true);
@@ -145,7 +161,7 @@ assert.equal(typeof matchRequest, 'function');
 // missing non-nullable key alone, and no field-level fallback exists), which
 // crashes a genuine music request straight to `failed` — no LLM call needed
 // to pin this, it's a pure schema.parse() check.
-const { REQUEST_SCHEMA_TOLERANT } = await import('../src/llm/internal/prompts/request.js');
+const { requestMatchSchema } = await import('../src/llm/internal/prompts/request.js');
 const validRest = {
   search_terms: ['test'], artist: null, genre: null, language: null,
   sort: null, scope: 'song', mood: null,
@@ -154,15 +170,15 @@ const validRest = {
 
 // Missing `kind` entirely (the common local-model omission) degrades to the
 // pre-existing safe default, 'track', instead of throwing.
-const missingKind: any = REQUEST_SCHEMA_TOLERANT.parse({ ...validRest });
+const missingKind: any = requestMatchSchema().parse({ ...validRest });
 assert.equal(missingKind.kind, 'track', 'a request with no "kind" key parses as "track", not a thrown error');
 
 // A malformed (non-enum) `kind` value degrades the same way.
-const badKind: any = REQUEST_SCHEMA_TOLERANT.parse({ ...validRest, kind: 'not-a-real-kind' });
+const badKind: any = requestMatchSchema().parse({ ...validRest, kind: 'not-a-real-kind' });
 assert.equal(badKind.kind, 'track', 'an unrecognised "kind" value parses as "track", not a thrown error');
 
 // A well-formed classification still passes through untouched either way.
-assert.equal(REQUEST_SCHEMA_TOLERANT.parse({ ...validRest, kind: 'track' }).kind, 'track');
-assert.equal(REQUEST_SCHEMA_TOLERANT.parse({ ...validRest, kind: 'chat' }).kind, 'chat');
+assert.equal(requestMatchSchema().parse({ ...validRest, kind: 'track' }).kind, 'track');
+assert.equal(requestMatchSchema().parse({ ...validRest, kind: 'chat' }).kind, 'chat');
 
 console.log('request-limits.test.ts: all assertions passed');

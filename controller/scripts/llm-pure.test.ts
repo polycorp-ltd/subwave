@@ -7,9 +7,9 @@ import test from 'node:test';
 import { z } from 'zod';
 import { generateText, APICallError, ToolChoiceViolationError } from 'ai';
 import { MockLanguageModelV3 } from 'ai/test';
-import { stripThinking, truncationError, extractJson, usageOf, perfOf, warningsOf, budgetMode, isGenerationControlError, isProviderRequestTimeout, isUnreachable, isTransient, isQuotaOrAuthError, isUpstreamOverloaded, isRateLimited, isModelUnavailable, isServerExhausted, isConnectionRefused, errReason, nearestId, isElevenLabsV3, isFishS21Model, cloudExpressionCueFamily, elevenLabsTtsModelIds, snapV3Stability, modelTolerant, schemaHint, clipText, soulBrief, SOUL_BRIEF_MAX, renderTerminalPrompt, messageText } from '../src/llm/internal/core/pure.js';
+import { stripThinking, truncationError, extractJson, leakedToolCallArgs, usageOf, perfOf, warningsOf, budgetMode, isGenerationControlError, isProviderRequestTimeout, isUnreachable, isTransient, isQuotaOrAuthError, isUpstreamOverloaded, isRateLimited, isModelUnavailable, isServerExhausted, isConnectionRefused, errReason, nearestId, isElevenLabsV3, isFishS21Model, cloudExpressionCueFamily, elevenLabsTtsModelIds, snapV3Stability, modelTolerant, schemaHint, clipText, soulBrief, SOUL_BRIEF_MAX, renderTerminalPrompt, messageText } from '../src/llm/internal/core/pure.js';
 import { withDeadline, withTransientRetry, retryAfterMs } from '../src/llm/internal/core/retry.js';
-import { reasoningFor, needsToolCallObject, repeatPenaltyApplies, appliedNumCtx, appliedRepeatPenalty, forcedToolChoice, nativeFirstStepToolChoice, thinkingMandatoryModel, discoveryStepsFor, gatedMaxStepsFor, runDiscoverySteps, DISCOVERY_STEPS_MIN, DISCOVERY_STEPS_MAX } from '../src/llm/internal/provider/capabilities.js';
+import { reasoningFor, needsToolCallObject, repeatPenaltyApplies, appliedNumCtx, appliedRepeatPenalty, isOllamaCloudLeg, declaresStableToolList, forcedToolChoice, nativeFirstStepToolChoice, thinkingMandatoryModel, discoveryStepsFor, gatedMaxStepsFor, runDiscoverySteps, DISCOVERY_STEPS_MIN, DISCOVERY_STEPS_MAX } from '../src/llm/internal/provider/capabilities.js';
 import { agentPlan } from '../src/llm/internal/strategy/plan.js';
 import { objectViaToolCall, emitInstructions, EMIT_ANSWER_INSTRUCTION } from '../src/llm/internal/strategy/object-via-tool.js';
 import { NATIVE_JSON_INSTRUCTION } from '../src/llm/internal/strategy/object.js';
@@ -20,7 +20,7 @@ import { personaToneDirectives, validatePersonasStrict, clampTtsSpeed, TTS_SPEED
 import { lengthMode, lengthPhrase } from '../src/llm/internal/prompts/system.js';
 import { showMusicLean } from '../src/llm/internal/prompts/picker.js';
 import { planSchema } from '../src/llm/internal/prompts/programme.js';
-import { modelForCloudRequest, resolveCloudModel, resolveCloudProvider, sharedCloudApiKeyForRequest, speedDirective } from '../src/llm/internal/speech/cloud-speech.js';
+import { deliveryHint, modelForCloudRequest, resolveCloudModel, resolveCloudProvider, sharedCloudApiKeyForRequest, speedDirective } from '../src/llm/internal/speech/cloud-speech.js';
 
 async function main() {
   console.log('isUnreachable vs isTransient (the failover gate):');
@@ -252,6 +252,12 @@ async function main() {
     assert.equal(isConnectionRefused({ code: 'EAI_AGAIN' }), false);
     assert.equal(isConnectionRefused({ code: 'ETIMEDOUT' }), false);
     assert.equal(isConnectionRefused({ code: 'ECONNRESET' }), false);
+  });
+  await test('a connect timeout counts as a refusal (each retry re-pays undici\'s 10 s)', () => {
+    assert.equal(isConnectionRefused({ code: 'UND_ERR_CONNECT_TIMEOUT' }), true);
+    assert.equal(isConnectionRefused({ message: 'fetch failed', cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }), true);
+    assert.equal(isConnectionRefused(new Error('Cannot connect to API: Connect Timeout Error (attempted address: api.example.com:443, timeout: 10000ms)') as any), true);
+    assert.equal(isConnectionRefused({ lastError: { code: 'UND_ERR_CONNECT_TIMEOUT' } }), true);
   });
   await test('a refused host is still transient+unreachable for the failover gate', () => {
     const e: any = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 127.0.0.1:11434' };
@@ -617,10 +623,12 @@ async function main() {
     }
     assert.equal(reasoningFor({ provider: 'openai', model: 'gpt-5.6-luna', reasoning: true }), 'medium');
   });
-  await test('requesty: minimal when suppressing — same wire bytes as the old providerOptions.requesty block', () => {
-    assert.equal(reasoningFor({ provider: 'requesty', model: 'openai/gpt-4o-mini', reasoning: true }), undefined);
-    assert.equal(reasoningFor({ provider: 'requesty', model: 'openai/gpt-4o-mini', reasoning: false }), 'minimal');
-    assert.equal(reasoningFor({ provider: 'requesty', model: 'openai/gpt-4o-mini', reasoning: true }, { forceNoThink: true }), 'minimal');
+  await test('requesty: none when suppressing, never minimal, which its router refuses for every id', () => {
+    for (const model of ['openai/gpt-4o-mini', 'anthropic/claude-haiku-5-5', 'google/gemini-2.5-flash']) {
+      assert.equal(reasoningFor({ provider: 'requesty', model, reasoning: true }), undefined);
+      assert.equal(reasoningFor({ provider: 'requesty', model, reasoning: false }), 'none');
+      assert.equal(reasoningFor({ provider: 'requesty', model, reasoning: true }, { forceNoThink: true }), 'none');
+    }
   });
   await test('gateway: none forwarded to the downstream vendor when suppressing (replaces the dual-block hack)', () => {
     assert.equal(reasoningFor({ provider: 'gateway', model: 'anthropic/claude-haiku-4.5', reasoning: true }), undefined);
@@ -662,6 +670,26 @@ async function main() {
     assert.equal(appliedNumCtx({ provider: 'ollama', model: 'qwen3', numCtx: 8192 }), 8192);
     assert.equal(appliedNumCtx({ provider: 'openai', model: 'gpt-4.1-mini', numCtx: 8192 }), null);
     assert.equal(appliedNumCtx({ provider: 'locca', model: 'qwen3', numCtx: 8192 }), null);
+  });
+  await test('one Ollama cloud test for num_ctx and the stable tool list (#2513)', () => {
+    const cases: Array<[string, string, boolean, string]> = [
+      ['glm-4.6:cloud', '', true, ':cloud tag'],
+      ['gpt-oss:120b-cloud', '', true, '-cloud tag'],
+      ['GPT-OSS:120B-CLOUD', '', true, 'any case'],
+      ['gpt-oss:120b', 'https://ollama.com', true, 'ollama.com as the server'],
+      ['gpt-oss:120b', 'https://api.ollama.com/', true, 'an ollama.com subdomain'],
+      ['qwen3:8b', 'http://ollama:11434', false, 'a local model'],
+      ['qwen3:8b', '', false, 'a blank server is the env default, read as local'],
+      ['cloudy-model:7b', 'not a url', false, 'cloud not at the end, and an unparseable server'],
+      ['qwen3:8b', 'https://ollama.com.example.net', false, 'a host that only starts with ollama.com'],
+    ];
+    for (const [model, ollamaUrl, cloud, why] of cases) {
+      assert.equal(isOllamaCloudLeg(model, ollamaUrl), cloud, why);
+      const leg = { provider: 'ollama', model, ollamaUrl, numCtx: 8192 };
+      // The two readers agree: a cloud leg gets no num_ctx and keeps the pinned gate.
+      assert.equal(appliedNumCtx(leg), cloud ? null : 8192, `num_ctx: ${why}`);
+      assert.equal(declaresStableToolList(leg), !cloud, `stable tool list: ${why}`);
+    }
   });
   await test('appliedRepeatPenalty: body-injection providers only, and only when > 1.0', () => {
     // openai-compatible + locca inject via the request body (the openai
@@ -815,7 +843,7 @@ async function main() {
     }
   });
   await test('native-strategy providers get room to seed, refine, cross-check', () => {
-    for (const provider of ['openai', 'anthropic', 'google', 'deepseek', 'openrouter', 'requesty', 'gateway']) {
+    for (const provider of ['openai', 'anthropic', 'google', 'deepseek', 'openrouter', 'requesty', 'cheaperinference', 'gateway']) {
       assert.equal(discoveryStepsFor({ provider }), 3, provider);
       assert.equal(gatedMaxStepsFor({ provider }), 4, provider);
     }
@@ -840,7 +868,7 @@ async function main() {
     // A zero/negative budget would force `done` at step 0 with an empty `seen`
     // map — the model could only fabricate an id. Every real descriptor sits
     // inside the band, so the clamp is the backstop, not the mechanism.
-    for (const provider of Object.keys({ ollama: 0, openai: 0, anthropic: 0, google: 0, deepseek: 0, openrouter: 0, requesty: 0, gateway: 0, locca: 0, 'openai-compatible': 0 })) {
+    for (const provider of Object.keys({ ollama: 0, openai: 0, anthropic: 0, google: 0, deepseek: 0, openrouter: 0, requesty: 0, cheaperinference: 0, gateway: 0, locca: 0, 'openai-compatible': 0 })) {
       const n = discoveryStepsFor({ provider });
       assert.ok(n >= DISCOVERY_STEPS_MIN && n <= DISCOVERY_STEPS_MAX, `${provider} budget ${n} out of band`);
       assert.equal(Number.isInteger(n), true, `${provider} budget must be a whole step count`);
@@ -1062,6 +1090,24 @@ async function main() {
     assert.throws(() => extractJson('no json here'));
     assert.throws(() => extractJson(''));
   });
+  await test('leakedToolCallArgs reads a Gemma 4 call written as text, and only the named tool', () => {
+    const read = (s: string) => { const a = leakedToolCallArgs(stripThinking(s), 'done'); return a === null ? null : JSON.parse(a); };
+    assert.deepEqual(read('call:done{id:<|"|>tr-123<|"|>,reason:<|"|>keeps it up<|"|>}<tool_call|>'), { id: 'tr-123', reason: 'keeps it up' });
+    assert.deepEqual(read('<|tool_call>call:done{id:<|"|>a<|"|>}<tool_call|>'), { id: 'a' }, 'with its opening tag');
+    assert.deepEqual(read('call:done{"id":"a","n":2}'), { id: 'a', n: 2 }, 'JSON-quoted arguments still read');
+    assert.deepEqual(read('call:done{say:null,ok:true,n:-1.5,tags:[<|"|>x<|"|>,<|"|>y<|"|>],in:{deep_key:<|"|>z<|"|>}}'),
+      { say: null, ok: true, n: -1.5, tags: ['x', 'y'], in: { deep_key: 'z' } });
+    assert.deepEqual(read('call:done{say:<|"|>He said "go": {now}, \\o/\nnew line<|"|>}'), { say: 'He said "go": {now}, \\o/\nnew line' },
+      'quotes, braces, colons and line breaks inside a string are text');
+    assert.deepEqual(read('call:randomSongs{n:3}<tool_call|>call:done{id:<|"|>b<|"|>}<tool_call|>'), { id: 'b' }, 'after a leaked discovery call');
+    assert.equal(read('call:randomSongs{}<tool_call|><|tool_response>'), null, 'a discovery call is never an answer');
+    assert.equal(read('call:doneish{id:<|"|>a<|"|>}'), null);
+    assert.equal(read('recall:done{id:<|"|>a<|"|>}'), null);
+    assert.equal(read('call:done{id:<|"|>tr-1'), null, 'cut off mid-string');
+    assert.equal(read('call:done{id:<|"|>tr-1<|"|>,'), null, 'never closed');
+    assert.equal(read(''), null);
+    assert.equal(read('{"id":"a"}'), null, 'plain JSON is extractJson\'s');
+  });
   await test('usageOf normalises totalUsage / usage / missing', () => {
     assert.deepEqual(usageOf({ totalUsage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }), { input: 10, output: 5, total: 15 });
     assert.deepEqual(usageOf({ usage: { promptTokens: 3, completionTokens: 2 } }), { input: 3, output: 2, total: 5 });
@@ -1272,6 +1318,42 @@ async function main() {
     assert.equal(clampTtsSpeed(1.23), 1.25);
     assert.equal(clampTtsSpeed(0.87), 0.85);
     assert.equal(clampTtsSpeed(1.0), 1.0);
+  });
+
+  await test('deliveryHint never pins a multilingual persona to one language', () => {
+    assert.deepEqual(deliveryHint({ language: 'English' }, 'elevenlabs', 'eleven_v3'), { language: 'en' });
+    assert.deepEqual(deliveryHint({ language: 'English', alsoSpeaks: ['Japanese'] }, 'elevenlabs', 'eleven_v3'), {});
+    assert.match(deliveryHint({ alsoSpeaks: ['Japanese'] }, 'openai', 'gpt-4o-mini-tts').instructions || '', /mixes English, Japanese/);
+  });
+
+  await test('deliveryHint: openai-compatible sends nothing unless compatSendLanguage is on', () => {
+    // Off (absent or false): exactly the pre-switch {} for every input.
+    assert.deepEqual(deliveryHint({ language: 'French' }, 'openai-compatible', 'chatterbox'), {});
+    assert.deepEqual(deliveryHint({ language: 'French', soul: 'warm' }, 'openai-compatible', 'chatterbox', { compatSendLanguage: false }), {});
+    const on = { compatSendLanguage: true };
+    assert.deepEqual(deliveryHint({ language: 'French' }, 'openai-compatible', 'chatterbox', on), { language: 'fr' });
+    assert.deepEqual(deliveryHint({ language: 'Greek' }, 'openai-compatible', 'chatterbox', on), { language: 'el' });
+    assert.deepEqual(deliveryHint({ language: ' brazilian portuguese ' }, 'openai-compatible', 'chatterbox', on), { language: 'pt' });
+    // An already-ISO value passes, but only a code the map knows.
+    assert.deepEqual(deliveryHint({ language: 'fr' }, 'openai-compatible', 'chatterbox', on), { language: 'fr' });
+    assert.deepEqual(deliveryHint({ language: 'EL' }, 'openai-compatible', 'chatterbox', on), { language: 'el' });
+    assert.deepEqual(deliveryHint({ language: 'xx' }, 'openai-compatible', 'chatterbox', on), {});
+    // Unknown or absent language → server default; the soul never rides here.
+    assert.deepEqual(deliveryHint({ language: 'Klingon' }, 'openai-compatible', 'chatterbox', on), {});
+    assert.deepEqual(deliveryHint({ soul: 'warm' }, 'openai-compatible', 'chatterbox', on), {});
+    // A mixed-language line is never pinned to one language.
+    assert.deepEqual(deliveryHint({ language: 'French', alsoSpeaks: ['English'] }, 'openai-compatible', 'chatterbox', on), {});
+  });
+
+  await test('deliveryHint: compatSendLanguage never changes another provider', () => {
+    const on = { compatSendLanguage: true };
+    for (const [provider, model] of [['openai', 'gpt-4o-mini-tts'], ['openai', 'tts-1'], ['elevenlabs', 'eleven_v3'], ['fish-audio', 's1']]) {
+      for (const input of [{ language: 'French' }, { language: 'fr' }, { language: 'Greek', soul: 'warm' }, { language: 'French', alsoSpeaks: ['English'] }]) {
+        assert.deepEqual(deliveryHint(input, provider, model, on), deliveryHint(input, provider, model), `${provider} ${JSON.stringify(input)}`);
+      }
+    }
+    // ElevenLabs keeps its name-only lookup: an ISO-shaped language still sends nothing.
+    assert.deepEqual(deliveryHint({ language: 'fr' }, 'elevenlabs', 'eleven_v3', on), {});
   });
 
   // At most one of body/atempo is non-null: send `speed` upstream or stretch locally.

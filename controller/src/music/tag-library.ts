@@ -1,7 +1,9 @@
 // Library tagger orchestrator. Phases: 0 enrich → 1 embed → 2 seed →
 // 3 KNN-propagate → 4 active-learn → 5 acoustic analyze, then a forward run
-// re-embeds the vectors phase 5's measurements marked. Each phase
-// short-circuits cleanly so partial runs make progress.
+// re-embeds the vectors phase 5's measurements marked. Between the two it asks
+// the LLM again about the new tracks it could not tell before phase 5 measured
+// them (tag-library/reask-policy.ts). Each phase short-circuits cleanly so
+// partial runs make progress.
 //
 // Run:  docker exec sub-wave-controller npx tsx src/music/tag-library.ts
 // Flags:
@@ -12,6 +14,10 @@
 //   --no-propagate        only embed + seed, skip phases 3-4 (debug)
 //   --reseed              drop + rebuild track_vectors; re-embed from scratch
 //   --re-enrich           null out enrichment cache and re-fetch from Navidrome
+//   --discogs-backfill    with Discogs tags on, look up every track still
+//                         without a Discogs answer (a normal run takes only
+//                         the tracks it enriches); --re-enrich re-asks the
+//                         run's own albums, except with --rescan
 //   --skip-enrich         embed using metadata only (debug)
 //   --skip-analyze        skip the acoustic bpm/key pass (Phase 5)
 //   --skip-tag            skip embed + mood tagging (phases 1-4); walk/enrich/
@@ -23,6 +29,9 @@
 //                         (never source='manual'). promptHash keys off
 //                         TAGGER_CONTRACT_VERSION + the mood vocabulary, not
 //                         the prompt text (#1548).
+//   --upgrade-blind       with --upgrade: re-tag only rows the LLM tagged
+//                         without audio measurements that have been measured
+//                         since (#2281), whatever their stamp
 //   --rescan              fire ONLY the selected re-* passes, each scoped to
 //                         already-done tracks; never forward-process the
 //                         untagged remainder
@@ -34,15 +43,14 @@ import { selectSeeds } from './seed-selector.js';
 import { selectEnrichIds } from './enrich-scope.js';
 import { vote, fuseNeighbours } from './tag-propagator.js';
 import { summariseEval, formatEvalSummary } from './propagation-eval.js';
-import { activeModelLabel } from '../llm/provider.js';
+import { tagModelLabel } from './tag-library/tag-model-label.js';
 import { setRawDebugStderrMirror } from '../llm/log.js';
-import { TAGGER_CONTRACT_VERSION } from './tagger-core.js';
 import { runAnalysisPass } from './analyze.js';
 import { adoptAndPrune } from './id-rotation.js';
 import { reportProgress, reportCatalogueReady, formatPhaseBreakdown, sortedPhaseTimings } from './tagger-progress.js';
 import { planRun } from './rescan-scope.js';
 import { acquireStandaloneLock, installPidfileCleanup } from './tagger-lock.js';
-import { phaseEmbed } from './tag-library/embed.js';
+import { embeddingPreflight, indexTextMode, phaseEmbed } from './tag-library/embed.js';
 import { logEvent } from './tag-library/log.js';
 import { phaseEnrich } from './tag-library/enrich.js';
 import {
@@ -53,7 +61,8 @@ import {
   walkNavidrome,
 } from './tag-library/flags.js';
 import { llmTagInBatches, resolveTagConsumers } from './tag-library/tag.js';
-import { runPropagatedEnergyPass } from './propagated-energy.js';
+import { reaskAfterAnalysis, rememberedUntaggable, tagPromptStamp } from './tag-library/tag-input.js';
+import { audioEnergyOptions, runAudioEnergyPass } from './propagated-energy.js';
 
 
 // Close (TRUNCATE-checkpoints the WAL) on every exit path; this CLI bails via
@@ -100,32 +109,22 @@ async function main() {
     return;
   }
 
-  if (!embeddings.isAvailable()) {
-    logEvent('error', 'Embeddings not available — set settings.embedding.enabled / provider');
+  // Preflight before opening the DB or walking Navidrome (#174, #319), the same
+  // one a standalone Analyse run makes before its re-embed (tag-library/embed.ts).
+  const preflight = await embeddingPreflight();
+  if (!preflight.ok) {
+    logEvent('error', preflight.message);
     process.exit(1);
   }
-
-  // Preflight before opening the DB or walking Navidrome (#174, #319). The probe
-  // reports the dimension measured from a real vector, which beats the name→dim
-  // guess, so an arbitrarily-named embedding model works.
-  const probe = await embeddings.ensureReady();
-  if (probe.code !== 'ok') {
-    logEvent('error', `Embedding preflight failed (${probe.code}): ${probe.message}`);
-    process.exit(1);
-  }
-  const embeddingDim = probe.dim ?? embeddings.resolveEmbeddingDim();
+  const embeddingDim = preflight.dim;
 
   // reseed lets open() recover from a model/dim swap instead of throwing the
   // dim-mismatch before the --reseed logic below runs (#307). Same-dim: no-op.
   await db.open({ embeddingDim, reseed: flags.reseed });
 
-  // Task-prefix mode this run embeds documents in. A reseed re-embeds
-  // everything so it adopts the active model's preferred mode; otherwise stay
-  // consistent with the stored vectors, since query embeds must match the
-  // documents (a legacy meta row with no mode = embedded bare).
-  const textMode = flags.reseed
-    ? embeddings.preferredTextMode()
-    : embeddings.resolveIndexTextMode(db.getEmbeddingMeta()?.textMode, db.vectorCount());
+  // Task-prefix mode this run embeds documents in (tag-library/embed.ts, the one
+  // rule both CLIs use).
+  const textMode = indexTextMode(flags.reseed);
   // Embed-text shape the index carries (#1246), same "describe what's stored"
   // rule as textMode: stays at the older format until a reseed rebuilds it.
   const textFormat = embeddings.resolveIndexTextFormat(
@@ -202,7 +201,7 @@ async function main() {
   };
 
   logEvent('info', `Starting up — ${db.allTaggedIds().length.toLocaleString('en-GB')} tracks already tagged`);
-  logEvent('info', `Tagging model — ${activeModelLabel()}`);
+  logEvent('info', `Tagging model — ${tagModelLabel()}`);
   logEvent('info', `Embedding model — ${embeddings.activeModelLabel()} (dim=${embeddingDim})`);
   console.log(
     `[tag] batch=${tagBatchSize} maxRounds=${maxRounds} knnK=${knnK} ` +
@@ -236,8 +235,10 @@ async function main() {
     if (flags.rescan && reembedIds.length === 0) reembedIds = db.unembeddedIds();
   }
 
-  const promptHash = embeddings.promptVocabHash(TAGGER_CONTRACT_VERSION);
-  const modelLabel = activeModelLabel();
+  const promptHash = tagPromptStamp();
+  // The tagging row's model (context routing), else the primary's: the label
+  // every answer is stamped with, so the stale check and the stamps agree.
+  const modelLabel = tagModelLabel();
 
   // Single- vs dual-LLM tagging: probed once here, not per phase, so the banner
   // prints once.
@@ -279,7 +280,15 @@ async function main() {
   // Forward scope: the untagged tracks this run discovers and tags, capped by
   // --limit. A re-scan's forward scope is empty — each re-* pass below redoes
   // only tracks that already carry that artifact, never the remainder.
-  const allUntagged = db.untaggedIds();
+  // Tracks the LLM already found untaggable with this same input, prompt stamp
+  // and model (#2283) stay in scope for enrich, embed and propagation, but never
+  // go to the LLM again. They sort last, so a --limit spends itself on the rest.
+  const noLlm = rememberedUntaggable(promptHash, tagConsumers.map(c => c.label));
+  const untaggedAll = db.untaggedIds();
+  const allUntagged = [
+    ...untaggedAll.filter(id => !noLlm.has(id)),
+    ...untaggedAll.filter(id => noLlm.has(id)),
+  ];
   const targetUntagged = flags.rescan
     ? []
     : flags.limit === Infinity
@@ -291,11 +300,20 @@ async function main() {
         `(not forward-processing ${allUntagged.length} untagged)`,
     );
   } else {
+    // The remembered untaggables are in scope but not "to tag": count them apart.
+    const held = targetUntagged.filter(id => noLlm.has(id)).length;
     logEvent(
       'info',
-      `${targetUntagged.length.toLocaleString('en-GB')} new tracks to tag ` +
+      `${(targetUntagged.length - held).toLocaleString('en-GB')} new tracks to tag ` +
         `(${allUntagged.length.toLocaleString('en-GB')} still untagged)`,
     );
+    if (held > 0) {
+      logEvent(
+        'info',
+        `${held.toLocaleString('en-GB')} more held back from the LLM: they came back untaggable before ` +
+          `with the same details, prompt and model (they can still take a neighbour vote)`,
+      );
+    }
   }
 
   // Phase 0: ENRICH. Normal runs enrich only the in-scope untagged tracks;
@@ -316,7 +334,9 @@ async function main() {
       const scopeNote = flags.rescan ? 'already-enriched tracks' : 'tracks';
       console.log(`[tag] --re-enrich: refreshing metadata for ${enrichIds.length} ${scopeNote}`);
     }
-    await phaseEnrich(enrichIds, flags.reEnrich, flags.limit);
+    await phaseEnrich(enrichIds, flags.reEnrich, flags.limit, {
+      discogsBackfill: flags.discogsBackfill, rescan: flags.rescan,
+    });
   } else if (flags.skipEnrich) {
     console.log('[tag] --skip-enrich: not fetching Last.fm tags or lyrics');
   }
@@ -328,6 +348,9 @@ async function main() {
   // when tagging is skipped.
   let llmCalls = 0;
   let llmTagged = 0;
+  // The rows phases 3-4 propagated in this run, for the re-vote after the
+  // trailing re-embed below.
+  const propagatedThisRun = new Set<string>();
   if (plan.forwardTag) {
     await phaseEmbed(targetUntagged, tagBatchSize, textMode);
     lap('embed');
@@ -352,6 +375,7 @@ async function main() {
       // --limit must reach the seed layer too, or layers 2-4 pull picks from
       // the full untagged pool. Bulk runs pass undefined.
       untaggedPool: limited ? new Set(targetUntagged) : undefined,
+      skip: noLlm,
       // k-means diversity layer. Candidates without a vector return null and
       // drop out inside the selector; the shortfall tops up randomly.
       embeddingForId: (id) => db.getVector(id),
@@ -368,7 +392,9 @@ async function main() {
       llmCalls += tagged.callCount;
       llmTagged += tagged.tagged;
       mergeByLeg(tagged.byLeg);
-      logEvent('success', `Mood tagging done — ${tagged.tagged}/${seedSelection.seeds.length}`);
+      for (const id of tagged.untaggable) noLlm.add(id);
+      const untaggableNote = tagged.untaggable.length > 0 ? ` (${tagged.untaggable.length} untaggable)` : '';
+      logEvent('success', `Mood tagging done — ${tagged.tagged}/${seedSelection.seeds.length}${untaggableNote}`);
     }
     lap('seed');
 
@@ -406,8 +432,11 @@ async function main() {
           promptHash,
           model: modelLabel,
         });
+        propagatedThisRun.add(id);
         propagated += 1;
-      } else {
+      } else if (!noLlm.has(id)) {
+        // An untaggable track may still take its neighbours' vote above, but
+        // asking the LLM again would get the same empty answer.
         uncertain.push(id);
       }
     }
@@ -430,6 +459,7 @@ async function main() {
       llmCalls += tagged.callCount;
       llmTagged += tagged.tagged;
       mergeByLeg(tagged.byLeg);
+      for (const id of tagged.untaggable) noLlm.add(id);
 
       // Re-propagate over in-scope tracks still untagged after this LLM round.
       let extra = 0;
@@ -451,8 +481,9 @@ async function main() {
             promptHash,
             model: modelLabel,
           });
+          propagatedThisRun.add(id);
           extra += 1;
-        } else {
+        } else if (!noLlm.has(id)) {
           stillUncertain.push(id);
         }
       }
@@ -502,7 +533,7 @@ async function main() {
     // analysis pass (a library can gain audio scores long after tagging).
     // Best-effort: never fails the run.
     try {
-      runPropagatedEnergyPass();
+      runAudioEnergyPass(audioEnergyOptions(settings.get()));
     } catch (err: any) {
       console.log(`[tag] audio energy pass failed: ${err?.message || err}`);
     }
@@ -520,23 +551,29 @@ async function main() {
 
   // Re-scan RE-DECIDE: re-LLM-tag tagged rows whose prompt or model went stale
   // (never manual). Scoped to the tagged set, never the untagged remainder.
+  // --upgrade-blind swaps the scope for the rows tagged without measurements
+  // that have been measured since (#2281); it never adds the stale ones.
   if (plan.reDecide) {
-    const stale = db.staleTaggedIds(
-      promptHash,
-      modelLabel,
-      flags.limit === Infinity ? undefined : flags.limit,
-    );
-    if (stale.length === 0) {
-      console.log('[tag] re-decide: no tagged rows are stale (prompt/model unchanged) — nothing to redo');
+    const reDecideLimit = flags.limit === Infinity ? undefined : flags.limit;
+    const redo = flags.upgradeBlind
+      ? db.blindTaggedIds(reDecideLimit)
+      : db.staleTaggedIds(promptHash, modelLabel, reDecideLimit);
+    const scope = flags.upgradeBlind ? 'blind' : 'stale';
+    if (redo.length === 0) {
+      console.log(
+        flags.upgradeBlind
+          ? '[tag] re-decide: no blind rows have been measured since they were tagged — nothing to redo'
+          : '[tag] re-decide: no tagged rows are stale (prompt/model unchanged) — nothing to redo',
+      );
     } else {
-      console.log(`[tag] re-decide: re-tagging ${stale.length} stale row(s)`);
+      console.log(`[tag] re-decide: re-tagging ${redo.length} ${scope} row(s)`);
       const tagged = await llmTagInBatches(
-        stale, tagBatchSize, promptHash, 'llm', tagConsumers, { phase: 'seed' },
+        redo, tagBatchSize, promptHash, 'llm', tagConsumers, { phase: 'seed' },
       );
       llmCalls += tagged.callCount;
       llmTagged += tagged.tagged;
       mergeByLeg(tagged.byLeg);
-      console.log(`[tag] re-decide done: ${tagged.tagged}/${stale.length} re-tagged`);
+      console.log(`[tag] re-decide done: ${tagged.tagged}/${redo.length} re-tagged`);
     }
     lap('seed');
   }
@@ -559,17 +596,72 @@ async function main() {
   }
   lap('analyze');
 
+  // Mood tagging asked this run's new tracks before the analysis measured them,
+  // so a track the model knows nothing about was asked without its Sound: part
+  // and often came back "could not tell". Ask those once more now (noLlm: marked
+  // by this run or held back at its start, so the seed budget still holds), the
+  // ones whose question the analysis changed (tag-library/reask-policy.ts, through
+  // the tagger's own staleness rule), on the same LLMs, stored by the same
+  // writer: a still-empty answer is marked under the new question, so the next
+  // run holds it back. Before the re-vote below, so a track the model tags now
+  // is never voted over and its tag is a voter for the tracks voted again.
+  if (plan.forwardTag && plan.analyze) {
+    const reask = reaskAfterAnalysis(targetUntagged, noLlm, promptHash, tagConsumers.map(c => c.label));
+    if (reask.length > 0) {
+      console.log(`[tag] asking the LLM again about ${reask.length} new tracks it could not tell, now measured`);
+      const tagged = await llmTagInBatches(reask, tagBatchSize, promptHash, 'llm', tagConsumers, { phase: 'learn' });
+      llmCalls += tagged.callCount;
+      llmTagged += tagged.tagged;
+      mergeByLeg(tagged.byLeg);
+      const untaggableNote = tagged.untaggable.length > 0 ? ` (${tagged.untaggable.length} still untaggable)` : '';
+      logEvent('success', `Mood tagging after analysis done — ${tagged.tagged}/${reask.length}${untaggableNote}`);
+      lap('learn');
+    }
+  }
+
   // Phase 5 measures the tracks phase 1 just embedded, so their Sound: words
   // land after their vectors and mark them dirty (#2236). Re-embed only the
   // marked rows now, so a new track gets its Sound: line in the run that
   // analysed it. Best-effort: a failure leaves the marks for the next run.
   if (plan.forwardTag && plan.analyze) {
+    let rebuilt: string[] = [];
     try {
-      await phaseEmbed([], tagBatchSize, textMode);
+      rebuilt = await phaseEmbed([], tagBatchSize, textMode);
     } catch (err) {
       logEvent('warning', `Re-embedding analysed tracks failed (non-fatal; the next run retries): ${err?.message || err}`);
     }
     lap('embed');
+
+    // Phases 3-4 voted this run's new tracks over their first vectors, which had
+    // no Sound: line yet. Vote again for the ones that took a propagated tag in
+    // this run and whose vectors were just rebuilt, over the vectors they will
+    // keep (#2313). Never an llm or manual row, never one tagged in an earlier
+    // run, and a vote that no longer clears the bar keeps the first one.
+    const revote = rebuilt.filter(id => propagatedThisRun.has(id) && db.getTrack(id)?.source === 'propagated');
+    if (revote.length > 0) {
+      try {
+        let changed = 0;
+        for (const id of revote) {
+          const result = voteForTrack(id);
+          if (result.votingNeighbours < 1 || result.confidence < confidenceThreshold || result.moods.length === 0) continue;
+          db.upsertTrackTags(id, {
+            moods: result.moods,
+            energy: result.energy,
+            source: 'propagated',
+            confidence: result.confidence,
+            promptHash,
+            model: modelLabel,
+          });
+          changed += 1;
+        }
+        console.log(`[tag] re-voted ${changed}/${revote.length} propagated tracks over their analysed vectors`);
+        // The vote rewrote their energy, so the audio correction runs over it again.
+        if (changed > 0) runAudioEnergyPass();
+      } catch (err: any) {
+        logEvent('warning', `Re-voting analysed tracks failed (non-fatal): ${err?.message || err}`);
+      }
+      lap('propagate');
+    }
   }
 
   finish(startedAt, llmCalls, llmTagged, byLeg, timings);

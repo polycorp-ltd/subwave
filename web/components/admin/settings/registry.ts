@@ -3,7 +3,7 @@
 
 import {
   Radio, Palette, Cpu, Mic, Library, Search, ListMusic,
-  Archive, Save, RadioTower, Heart, Music2, BrainCircuit,
+  Archive, Save, RadioTower, Heart, Music2,
   MessageCircle,
   Layers,
 } from 'lucide-react';
@@ -39,7 +39,8 @@ export interface SectionSpec {
 
 export const LLM_PROVIDER_FORM_KEYS = [
   'llm.provider', 'llm.model', 'llm.ollamaUrl', 'llm.numCtx', 'llm.repeatPenalty',
-  'llm.providerBaseUrls', 'llm.headers', 'llm.compatibleMode', 'llm.reasoning',
+  'llm.providerBaseUrls', 'llm.headers', 'llm.bodyParams', 'llm.toolCallBodyParams', 'llm.compatibleMode', 'llm.reasoning',
+  'llm.reasoningEffort', 'llm.callRouting', 'llm.callModels',
   'llm.toolChoice', 'llm.pauseWhenEmpty', 'llm.dailyTokenCap', 'llm.budgetSoftPct',
   'llm.exemptRequests', 'llm.maxOutputTokens', 'llm.geminiSafety', 'llm.fallback',
 ] as const;
@@ -48,8 +49,8 @@ export const LLM_PROVIDER_FORM_KEYS = [
 // stem cache under transitions; it saves to `audio.*`). One list, read by the
 // section's dirty check and its SaveBar's error scope.
 export const STEM_FORM_KEYS = [
-  'transitions.pairDrain', 'transitions.stemBlends', 'transitions.pickTimeStems',
-  'transitions.stemCache', 'transitions.stemCacheGb',
+  'transitions.stemMixes', 'transitions.stemMixFirst', 'transitions.pairDrain', 'transitions.cacheNewStyleStems',
+  'transitions.stemCacheGb', 'transitions.beatGridPickTimeDevice',
 ] as const;
 
 // `satisfies`, never a `readonly SectionSpec[]` annotation: the annotation
@@ -65,7 +66,7 @@ export const SECTIONS = [
   },
   {
     id: 'music', group: 'the station', label: 'Music source',
-    hint: 'navidrome · subsonic', icon: Music2,
+    hint: 'navidrome · jellyfin · plex', icon: Music2,
     formKeys: [],
   },
   {
@@ -95,25 +96,20 @@ export const SECTIONS = [
   {
     id: 'behaviour', group: 'the dj', label: 'DJ behaviour',
     hint: 'speech · segments · handovers', icon: MessageCircle,
-    formKeys: ['djTalkOnlyBetweenTracks', 'pauseTalkMinSeconds', 'djBehaviour', 'llm.segmentRuntime'],
+    formKeys: ['djTalkOnlyBetweenTracks', 'pauseTalkMinSeconds', 'djBehaviour', 'llm.segmentRuntime', 'autoReturn', 'mic'],
   },
   {
-    // One-field setup for the hosted DJ Brain: writes both `llm` and
-    // `tts.cloud` in a single save, but owns neither slice — the LLM provider
-    // and TTS voice sections keep the dirty tracking for those keys, and this
-    // one holds local state only, so it lists no formKeys.
-    id: 'brain', group: 'the dj', label: 'DJ Brain',
-    hint: 'one field · brain + voice', icon: BrainCircuit,
-    formKeys: [],
-  },
-  {
+    // The hosted DJ Brain is a source on this page and a note on TTS voice,
+    // not a tab of its own: it is a preset over these two, and a third tab
+    // writing their keys read as a third thing to set up (?section=brain
+    // still lands here, SettingsPanel RENAMED).
     id: 'llm', group: 'the dj', label: 'LLM provider',
-    hint: 'model routing', icon: Cpu,
+    hint: 'dj brain · your own model', icon: Cpu,
     formKeys: LLM_PROVIDER_FORM_KEYS,
   },
   {
     id: 'tts', group: 'the dj', label: 'TTS voice',
-    hint: 'default engine', icon: Mic,
+    hint: 'engine · station voice', icon: Mic,
     formKeys: ['tts', 'kokoroLang'],
   },
   {
@@ -138,7 +134,7 @@ export const SECTIONS = [
     // `transitions` is split at the leaf: the crossfade curve and the DJ
     // transition effects stay on Broadcast & mixer, where their cards are.
     id: 'stems', group: 'operations', label: 'Stems',
-    hint: 'cache · blends · cleanup', icon: Layers,
+    hint: 'mixes · cache · cleanup', icon: Layers,
     formKeys: STEM_FORM_KEYS,
   },
   {
@@ -151,9 +147,15 @@ export const SECTIONS = [
     // list is what drives the dirty-check that decides whether the save bar
     // shows at all. Without it, toggling "Fade out at a show change" alone
     // never registers as a change and the save prompt never appears.
-    // The stem fields of 'transitions' moved to the Stems section with their
-    // card; the crossfade curve and the effects stay here with theirs.
-    formKeys: ['crossfadeDuration', 'ducking', 'maxTrackSeconds', 'maxTrackLengthMode', 'fadeAtShowEnd', 'silenceTrim', 'transitions.equalPowerCrossfade', 'transitions.effects', 'stream', 'loudness'],
+    // 'transitions' is split at the leaf: its stem fields moved to the Stems
+    // section with their card; the Crossfade card's own fields and the DJ
+    // transition effects stay here by path, or editing them alone never shows
+    // this section's save bar.
+    formKeys: [
+      'crossfadeDuration', 'ducking', 'maxTrackSeconds', 'maxTrackLengthMode', 'fadeAtShowEnd', 'silenceTrim', 'stream', 'loudness',
+      'transitions.equalPowerCrossfade', 'transitions.fadeAudibleEnd', 'transitions.fadeAudibleEndDb',
+      'transitions.tailFromCurve', 'transitions.effects',
+    ],
   },
 ] as const satisfies readonly SectionSpec[];
 
@@ -178,11 +180,11 @@ export const RESTART_PATHS: readonly string[] = [
   'ducking.voice',
   'ducking.intro',
   'archive.enabled',
+  'mic.enabled',
   'archive.bitrate',
   'stream.opusEnabled',
   'stream.opusBitrate',
   'stream.flacEnabled',
-  'stream.oggIcyMetadata',
   'stream.aacEnabled',
   'stream.aacBitrate',
   'stream.bitrate',
@@ -200,14 +202,14 @@ export const RESTART_PATHS: readonly string[] = [
 export const ADVANCED_CARDS: Partial<Record<SectionId, readonly string[]>> = {
   station: ['listener-requests', 'public-api'],
   selection: ['agent-deadline', 'repeat-variety', 'minimum-track-length', 'guest-musical-leanings'],
-  behaviour: ['pause-and-talk', 'prompt-memory', 'extended-sleeve-notes'],
+  behaviour: ['pause-and-talk', 'prompt-memory', 'banter', 'extended-sleeve-notes'],
   llm: ['fallback', 'reasoning', 'idle-behaviour', 'daily-token-budget'],
-  tts: ['fallback-voice'],
-  library: ['seed-phase', 'propagation', 'enrichment'],
+  tts: ['voice-levelling', 'fallback-voice'],
+  library: ['beat-grids', 'seed-phase', 'propagation', 'enrichment'],
   listeners: ['ai-dj-influence'],
   broadcast: [
     'crossfade', 'duck-depth', 'dj-transition-effects', 'max-track-length', 'dead-air-trim',
-    'loudness-levelling', 'opus-stream', 'flac-stream', 'ogg-metadata',
+    'loudness-levelling', 'opus-stream', 'flac-stream',
     'aac-stream', 'stream-mp3-bitrate', 'listener-buffer', 'max-listeners',
     'listener-country',
   ],
@@ -249,17 +251,21 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'Publish persona souls', section: 'station', card: 'Public API', keywords: 'system prompt schedule personas public json' },
 
   // ── music source ───────────────────────────────────────────────────────────
-  { label: 'Server URL', section: 'music', card: 'Navidrome server', keywords: 'navidrome subsonic host url' },
-  { label: 'Username', section: 'music', card: 'Navidrome server', keywords: 'navidrome subsonic login user' },
-  { label: 'Password', section: 'music', card: 'Navidrome server', keywords: 'navidrome subsonic secret salt token' },
+  // These open Settings → Music source, which shows the Music source page's Source tab.
+  { label: 'Navidrome connection', section: 'music', card: 'Music source page', keywords: 'navidrome subsonic host url server username password login' },
+  { label: 'Music source', section: 'music', card: 'Music source page', keywords: 'navidrome jellyfin plex router plugin library backend switch' },
+  { label: 'Combine libraries', section: 'music', card: 'Music source page', keywords: 'merge combine two libraries jellyfin plex' },
+  { label: 'Source plugins', section: 'music', card: 'Music source page', keywords: 'plugin rescan emby third-party source install' },
 
   // ── skin & themes ──────────────────────────────────────────────────────────
-  { label: 'Station skin', section: 'theme', card: 'Player skin', keywords: 'classic unit platter drift subamp tty listen face' },
+  { label: 'Station skin', section: 'theme', card: 'Player skin', keywords: 'classic unit platter drift glass tty listen face' },
   { label: 'Active theme', section: 'theme', card: 'Themes', keywords: 'palette colours colors newsprint nightshift dark light' },
   { label: 'Show the tune-in overlay', section: 'theme', card: 'Tune-in overlay', keywords: 'gate tap to listen splash' },
   { label: 'Show the Booth Sprite', section: 'theme', card: 'Booth Buddy', keywords: 'mascot sprite request box' },
 
   // ── llm provider ───────────────────────────────────────────────────────────
+  { label: 'Source', section: 'llm', card: 'Provider', keywords: 'dj brain hosted own provider one key' },
+  { label: 'DJ Brain key', section: 'llm', card: 'Provider', keywords: 'dj brain studio hosted access token subwave getsubwave plan' },
   { label: 'Provider', section: 'llm', card: 'Provider', keywords: LLM_PROVIDER_IDS.join(' ') },
   { label: 'Ollama server URL', section: 'llm', card: 'Provider', keywords: 'host docker internal 11434 local' },
   { label: 'API key', section: 'llm', card: 'Provider', keywords: 'token secret credential sk-' },
@@ -286,6 +292,7 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
 
   // ── tts voice ──────────────────────────────────────────────────────────────
   { label: 'DJ speech', section: 'tts', card: 'Station voice', keywords: 'on air music only mute silent' },
+  { label: 'DJ Brain studio voice', section: 'tts', card: 'Voice engine', keywords: 'dj brain studio hosted voice plan personas station default' },
   { label: 'Engine', section: 'tts', card: 'Voice engine', keywords: 'piper kokoro chatterbox pocket-tts cloud remote' },
   { label: 'Voice', section: 'tts', card: 'Voice engine', keywords: 'speaker accent alba amy' },
   { label: 'Voice level (dB)', section: 'tts', card: 'Voice engine', keywords: 'gain trim loudness decibel' },
@@ -293,7 +300,9 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'API key', section: 'tts', card: 'Voice engine', keywords: 'openai elevenlabs fish audio cloud token' },
   { label: 'Model', section: 'tts', card: 'Voice engine', keywords: 'cloud speech model gpt-4o-mini-tts' },
   { label: 'Latency mode', section: 'tts', card: 'Voice engine', keywords: 'fish audio low normal balanced' },
+  { label: 'Send each DJ’s language', section: 'tts', card: 'Voice engine', keywords: 'openai-compatible chatterbox multilingual accent iso language code persona' },
   { label: 'Server URL', section: 'tts', card: 'Voice engine', keywords: 'remote http endpoint' },
+  { label: 'Voice levelling', section: 'tts', card: 'Voice levelling', keywords: 'lufs loudness normalise quiet loud takes' },
   { label: 'Fallback engine', section: 'tts', card: 'Fallback voice', keywords: 'rescue voice slot backup' },
 
   // ── dj behaviour ───────────────────────────────────────────────────────────
@@ -301,17 +310,22 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'Artist spacing', section: 'selection', card: 'Repeat & variety', keywords: 'variety repeat artist slots' },
   { label: 'Album cooldown', section: 'selection', card: 'Repeat & variety', keywords: 'record repeat hours' },
   { label: 'Minimum track length', section: 'selection', card: 'Minimum track length', keywords: 'short tracks seconds skits interludes' },
+  { label: 'Live mic', section: 'behaviour', card: 'Live mic', keywords: 'microphone talk live dj presenter voice break console paired restart' },
+  { label: 'Longest mic break', section: 'behaviour', card: 'Live mic', keywords: 'microphone limit seconds hold music' },
+  { label: 'Back to Auto', section: 'behaviour', card: 'Back to Auto', keywords: 'auto return manual assist mode empty queue minutes timeout station mode' },
   { label: 'Pause-and-talk', section: 'behaviour', card: 'Pause-and-talk', keywords: 'pause music silence segment minimum length' },
   { label: 'Talk placement', section: 'behaviour', card: 'Talk placement', keywords: 'between tracks boundary interrupt over song duck mid-song' },
   { label: 'Recent lines', section: 'behaviour', card: 'Prompt memory', keywords: 'recap repeat anti-repeat context history limit' },
   { label: 'Lookback window', section: 'behaviour', card: 'Prompt memory', keywords: 'minutes recap repeat anti-repeat context history' },
   { label: 'Characters per line', section: 'behaviour', card: 'Prompt memory', keywords: 'chars length recap tokens context' },
   { label: 'Show changes', section: 'behaviour', card: 'Show changes', keywords: 'handoff presenter same host acknowledgement shift transition programme' },
+  { label: 'Hold the music between presenters', section: 'behaviour', card: 'Banter', keywords: 'air gap duck music between speakers banter exchange fade multi-voice' },
   { label: 'Extended Sleeve Notes', section: 'behaviour', card: 'Extended Sleeve Notes', keywords: 'source backed editorial provenance provider credits artist context coming soon' },
   { label: 'Link style', section: 'behaviour', card: 'Link style', keywords: 'release year regular occasional rare metadata sleeve notes' },
 
   // ── library tagger ─────────────────────────────────────────────────────────
   { label: 'Tagger', section: 'library', card: 'Tagger', keywords: 'enabled tagging runs moods genres' },
+  { label: 'Beat grids', section: 'library', card: 'Beat grids', keywords: 'legacy whole track beat this downbeats transition backfill remeasure cpu cuda' },
   { label: 'LLM batch size', section: 'library', card: 'Tagger', keywords: 'batch tracks per call seed' },
   { label: 'Provider', section: 'library', card: 'Embedding server', keywords: `embedding ${EMBEDDING_PROVIDER_IDS.join(' ')} inherit` },
   { label: 'Model', section: 'library', card: 'Embedding server', keywords: 'nomic-embed-text embedding model reindex' },
@@ -325,11 +339,13 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'Active-learning rounds', section: 'library', card: 'Propagation', keywords: 'rounds least confident passes' },
   { label: 'Last.fm tags', section: 'library', card: 'Enrichment', keywords: 'crowd tags embed text' },
   { label: 'Last.fm track tags', section: 'library', card: 'Enrichment', keywords: 'lastfm per song crowd tags backfill' },
+  { label: 'Tags from Discogs (genres and styles, per album)', section: 'library', card: 'Enrichment', keywords: 'discogs styles genres album crowd tags lastfm replacement' },
   { label: 'Lyrics', section: 'library', card: 'Enrichment', keywords: 'lyrics embed text' },
+  { label: 'Ask again for missing original years', section: 'library', card: 'Enrichment', keywords: 'musicbrainz discogs year era not found retry days expire' },
 
   // ── web search ─────────────────────────────────────────────────────────────
-  { label: 'Provider', section: 'search', card: 'Provider', keywords: 'duckduckgo tavily brave searxng keenable firecrawl live facts' },
-  { label: 'API key', section: 'search', card: 'Provider', keywords: 'tavily brave keenable firecrawl token search_api_key' },
+  { label: 'Provider', section: 'search', card: 'Provider', keywords: 'duckduckgo tavily brave searxng keenable parallel firecrawl outcrawl specstream live facts' },
+  { label: 'API key', section: 'search', card: 'Provider', keywords: 'tavily brave keenable firecrawl outcrawl specstream token search_api_key' },
   { label: 'SearXNG URL', section: 'search', card: 'Provider', keywords: 'self hosted meta search json' },
   { label: 'Engines', section: 'search', card: 'Provider', keywords: 'searxng engines pin restrict google duckduckgo wikipedia' },
 
@@ -361,18 +377,24 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'Archive bitrate', section: 'archives', card: 'Hourly archive', keywords: 'kbps encoder cpu restart' },
   { label: 'Keep recordings for', section: 'archives', card: 'Hourly archive', keywords: 'retention days disk cleanup' },
 
+  // ── backup ──────────────────────────────────────────────────────────────────
+  { label: 'Database maintenance', section: 'backup', card: 'Database maintenance', keywords: 'library db sqlite vacuum compact shrink free list unused pages rebuild without rowid rollback copy disk size report restart' },
+
   // ── broadcast & mixer ────────────────────────────────────────────────────────────
   { label: 'Stop stream', section: 'broadcast', card: 'Broadcast', keywords: 'off air disconnect icecast mount' },
   { label: 'Pause when the room is empty', section: 'broadcast', card: 'Idle pause', keywords: 'idle empty listeners resume' },
   { label: 'Crossfade duration', section: 'broadcast', card: 'Crossfade', keywords: 'overlap seams transition restart' },
   { label: 'DJ over silence duck depth', section: 'broadcast', card: 'Duck depth', keywords: 'ducking voice smooth_add say idents heavy restart' },
   { label: 'DJ over a track duck depth', section: 'broadcast', card: 'Duck depth', keywords: 'ducking intro talk over link light smooth_add restart' },
-  { label: 'Pair-aware transitions', section: 'stems', card: 'Stem transitions', keywords: 'pair drain successor crossfade' },
-  { label: 'Stem cache', section: 'stems', card: 'Stem transitions', keywords: 'demucs drums bass vocals disk' },
-  { label: 'Stem cache budget', section: 'stems', card: 'Stem transitions', keywords: 'gb evict oldest' },
-  { label: 'Stem-blend seams', section: 'stems', card: 'Stem transitions', keywords: 'drums carry under intro blend' },
+  { label: 'Stem mixes', section: 'stems', card: 'Stem mixes', keywords: 'stem blend beats legacy new style drums bass vocals tempo match beat sync' },
+  { label: 'Pair-aware transitions', section: 'stems', card: 'Stem mixes', keywords: 'pair drain successor crossfade' },
+  { label: 'Keep stems for reuse', section: 'stems', card: 'Stem mixes', keywords: 'stem cache demucs disk' },
+  { label: 'Stem cache budget', section: 'stems', card: 'Stem mixes', keywords: 'gb evict oldest' },
+  { label: 'Delete old stems', section: 'stems', card: 'Delete old stems', keywords: 'legacy stem cache cleanup disk space free' },
   { label: 'Orphan stems cleanup', section: 'stems', card: 'Orphan stems cleanup', keywords: 'quarantine purge deleted tracks left library reclaim disk daily pass' },
   { label: 'Crossfade curve', section: 'broadcast', card: 'Crossfade', keywords: 'equal power linear dip fade shape' },
+  { label: 'Cut fade endings at their audible end', section: 'broadcast', card: 'Crossfade', keywords: 'fade out ending tail silence quiet inaudible cue out exit overlap' },
+  { label: 'Audible end (dB under the track\'s loudness)', section: 'broadcast', card: 'Crossfade', keywords: 'fade ending threshold db lufs quiet inaudible cut earlier' },
   { label: 'Sweep', section: 'broadcast', card: 'DJ transition effects', keywords: 'transition effect filter gear change clash dj mode' },
   { label: 'Washout', section: 'broadcast', card: 'DJ transition effects', keywords: 'transition effect echo tail dub exit length cap dj mode' },
   { label: 'Blend', section: 'broadcast', card: 'DJ transition effects', keywords: 'transition effect spectral handover locked pair dj mode' },
@@ -385,10 +407,9 @@ export const SETTINGS_INDEX: readonly IndexEntry[] = [
   { label: 'Loudness source', section: 'broadcast', card: 'Loudness levelling', keywords: 'replaygain measured lufs' },
   { label: 'Target loudness', section: 'broadcast', card: 'Loudness levelling', keywords: 'lufs normalisation level' },
   { label: 'Max boost', section: 'broadcast', card: 'Loudness levelling', keywords: 'db cap gain ceiling' },
-  { label: 'Serve the secondary Opus mount', section: 'broadcast', card: 'Opus stream', keywords: 'opus ogg mount restart' },
+  { label: 'Serve the secondary Opus mount', section: 'broadcast', card: 'Opus stream', keywords: 'opus ogg mount metadata tags restart' },
   { label: 'Bitrate', section: 'broadcast', card: 'Opus stream', keywords: 'opus kbps restart' },
-  { label: 'Serve the lossless FLAC mount', section: 'broadcast', card: 'FLAC stream', keywords: 'flac lossless ogg mount restart' },
-  { label: 'Push ICY track titles on the Opus mount', section: 'broadcast', card: 'Ogg metadata', keywords: 'opus icy metadata ogg flac native tags titles' },
+  { label: 'Serve the lossless FLAC mount', section: 'broadcast', card: 'FLAC stream', keywords: 'flac lossless ogg mount metadata tags restart' },
   { label: 'Serve the AAC mount', section: 'broadcast', card: 'AAC stream', keywords: 'aac adts mount restart' },
   { label: 'Bitrate', section: 'broadcast', card: 'AAC stream', keywords: 'aac kbps restart' },
   { label: 'Bitrate', section: 'broadcast', card: 'Stream MP3 bitrate', keywords: 'mp3 kbps stream restart' },

@@ -39,6 +39,11 @@ const GUIDE = [
     blurb: 'For the operator — signing in, tuning the DJ, scheduling shows, and managing jingles.',
   },
   {
+    href: '/manual/alexa',
+    label: 'Alexa',
+    blurb: 'Connect a station-owned Alexa Custom Skill, choose a reliable invocation name, and test it in development mode.',
+  },
+  {
     href: '/manual/themes',
     label: 'Skins & Themes',
     blurb: 'Swap the player face between eight built-in skins, pick the station-wide palette, or fork the reference player entirely.',
@@ -108,7 +113,7 @@ export default function Overview() {
           />
           <ManualFigure
             src="/screenshots/admin-dash.webp"
-            alt="The SUB/WAVE admin Dash: what's on air, listener and latency gauges, the queue, the booth log, and manual voice controls"
+            alt="The SUB/WAVE admin Dash: the Mixing Desk with a waveform running from the song on air into the next, the queue and its transitions, and below it the manual voice desk beside the booth log"
             caption="The operator's side — the admin console at /admin."
             width={2732}
             height={2048}

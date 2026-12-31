@@ -2,25 +2,28 @@
 // as the tool's config argument. Derive forms from these fields, not skill names
 // (#1300 bug 11). Pure rules are pinned by scripts/skill-config-fields.test.ts.
 
+import { SKILL_VOICE_KEYS } from '../schemas/skill-server.js';
+
 // Frontmatter keys writeSkillFile EMITS from its own typed fields. Two jobs:
 // a skill may not redeclare one as a config field (the line would be written
 // twice), and the preserve pass below must not carry one through (the form is
 // authoritative for them — `contextFields` rides along as the legacy alias of
 // `context`, which writeSkillFile supersedes).
-export const OWNED_FRONTMATTER_KEYS = new Set([
+export const OWNED_FRONTMATTER_KEYS = new Set<string>([
   'name', 'label', 'cooldown', 'context', 'contextFields',
   'window', 'requiresKey', 'tags', 'cron', 'cronOnly', 'cohosts',
+  ...Object.values(SKILL_VOICE_KEYS),
 ]);
 
 // Keys a skill may not declare as a knob: everything writeSkillFile owns, plus
 // `toolDescription` (the loader reads it for the agent-facing tool blurb) and
 // `brief` (the admin form always sends one, which the legacy top-level body
 // shape in routes/dj.ts would otherwise capture into a frontmatter line).
-export const RESERVED_CONFIG_KEYS = new Set([
+const RESERVED_CONFIG_KEYS = new Set([
   ...OWNED_FRONTMATTER_KEYS, 'toolDescription', 'brief',
 ]);
 
-export const CONFIG_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,32}$/;
+const CONFIG_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,32}$/;
 export const CONFIG_FIELDS_LIMIT = 8;
 const TEXT_MAX = 300;
 

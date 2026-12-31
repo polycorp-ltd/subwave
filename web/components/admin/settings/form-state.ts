@@ -1,6 +1,7 @@
 import { normalizeStationLocale } from '../../../lib/format';
-import { normalizeGeminiSafety, SHORTLIST_PASSES_DEFAULT, TRANSITION_EFFECTS, ttsVoiceLevellingSchema, type TransitionEffect } from '../../../lib/schemas.generated';
+import { normalizeCallModels, normalizeGeminiSafety, normalizeReasoningEffort, SHORTLIST_PASSES_DEFAULT, AUTO_RETURN_MINUTES_DEFAULT, MIC_MAX_SECONDS_DEFAULT, ORIGINAL_YEAR_RETRY_DAYS_DEFAULT, TRANSITION_EFFECTS, ttsVoiceLevellingSchema, type TransitionEffect } from '../../../lib/schemas.generated';
 import type { FormState, SettingsData, LlmHeaderRow } from './shared';
+import { bodyParamRows } from './llmBodyParams';
 
 // The single client-side copy, read by both form hydration and the dirty-check.
 // Must mirror DEFAULTS.tts.cloud in controller/src/settings.ts.
@@ -43,21 +44,25 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
     maxTrackSeconds: String(v.maxTrackSeconds ?? 0),
     fadeAtShowEnd: v.fadeAtShowEnd === true,
     silenceTrim: {
-      enabled: v.silenceTrim?.enabled ?? false,
+      enabled: v.silenceTrim?.enabled ?? true,
       minGapMs: String(v.silenceTrim?.minGapMs ?? 1500),
     },
     transitions: {
+      stemMixes: v.transitions?.stemMixes === true,
+      stemMixFirst: v.transitions?.stemMixFirst === 'beats' ? 'beats' : 'blend',
       pairDrain: v.transitions?.pairDrain ?? true,
-      stemBlends: v.transitions?.stemBlends ?? false,
-      pickTimeStems: v.transitions?.pickTimeStems === true,
-      equalPowerCrossfade: v.transitions?.equalPowerCrossfade === true,
+      cacheNewStyleStems: v.transitions?.cacheNewStyleStems === true,
+      equalPowerCrossfade: v.transitions?.equalPowerCrossfade !== false,
+      fadeAudibleEnd: v.transitions?.fadeAudibleEnd === true,
+      fadeAudibleEndDb: String(v.transitions?.fadeAudibleEndDb ?? 20),
+      tailFromCurve: v.transitions?.tailFromCurve !== false,
       // Absent reads as ON, matching the controller's resolver
       // (settings/transition-effects.ts) — a station that has never saved
       // this block has the whole kit.
       effects: Object.fromEntries(
         TRANSITION_EFFECTS.map(k => [k, v.transitions?.effects?.[k] !== false]),
       ) as Record<TransitionEffect, boolean>,
-      stemCache: v.audio?.stemCache ?? false,
+      beatGridPickTimeDevice: v.audio?.beatGridPickTimeDevice === 'gpu' ? 'gpu' : 'cpu',
       stemCacheGb: String(v.audio?.stemCacheGb ?? 15),
     },
     archive: {
@@ -73,7 +78,6 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
       aacBitrate: String(v.stream?.aacBitrate ?? 192),
       bitrate: String(v.stream?.bitrate ?? 192),
       bufferSeconds: String(v.stream?.bufferSeconds ?? 22),
-      oggIcyMetadata: v.stream?.oggIcyMetadata ?? true,
       idleWhenEmpty: v.stream?.idleWhenEmpty ?? false,
       idleAfterMinutes: String(v.stream?.idleAfterMinutes ?? 10),
       maxListeners: String(v.stream?.maxListeners ?? 100),
@@ -96,6 +100,10 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
       password: v.privacy?.password ?? '',
       publishPersonaSouls: v.privacy?.publishPersonaSouls ?? false,
     },
+    alexa: {
+      enabled: v.alexa?.enabled === true,
+      skillId: v.alexa?.skillId ?? '',
+    },
     requests: {
       enabled: v.requests?.enabled !== false,
       maxPending: String(v.requests?.maxPending ?? 6),
@@ -110,10 +118,15 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
     // controller's own coercion in settings.load().
     djTalkOnlyBetweenTracks: v.djTalkOnlyBetweenTracks === true,
     pauseTalkMinSeconds: String(v.pauseTalkMinSeconds ?? 20),
+    autoReturn: { minutes: String(v.autoReturn?.minutes ?? AUTO_RETURN_MINUTES_DEFAULT) },
+    mic: { enabled: v.mic?.enabled === true, maxSeconds: String(v.mic?.maxSeconds ?? MIC_MAX_SECONDS_DEFAULT) },
     djBehaviour: {
       showWelcome: v.djBehaviour?.showWelcome === true,
       previewNextShow: v.djBehaviour?.previewNextShow !== false,
       sameHostAcknowledgement: v.djBehaviour?.sameHostAcknowledgement === true,
+      // Absent (a settings.json predating the key) reads as OFF, the
+      // established per-line delivery, matching settings.load()'s coercion.
+      holdDuckBetweenSpeakers: v.djBehaviour?.holdDuckBetweenSpeakers === true,
       extendedSleeveNotes: v.djBehaviour?.extendedSleeveNotes === true,
       releaseYearMentions: v.djBehaviour?.releaseYearMentions ?? 'regular',
       recapLimit: String(v.djBehaviour?.recapLimit ?? 10),
@@ -142,7 +155,10 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
       },
       kokoro: { voice: v.tts?.kokoro?.voice ?? 'bf_isabella' },
       chatterbox: { referenceVoice: v.tts?.chatterbox?.referenceVoice ?? '' },
-      pocketTts: { voice: v.tts?.pocketTts?.voice ?? 'alba' },
+      pocketTts: {
+        voice: v.tts?.pocketTts?.voice ?? 'alba',
+        lang: v.tts?.pocketTts?.lang ?? '',
+      },
       // Absent block = the engine's own defaults, matching the controller's
       // coercion: an empty model means "walk the fallback chain".
       gemini: {
@@ -176,6 +192,7 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
         compatParams: Array.isArray(v.tts?.cloud?.compatParams)
           ? v.tts.cloud.compatParams.map(p => ({ key: String(p?.key ?? ''), value: String(p?.value ?? '') }))
           : [],
+        compatSendLanguage: v.tts?.cloud?.compatSendLanguage === true,
       },
       remote: { url: v.tts?.remote?.url ?? '' },
       // Per-engine voice level (dB), keyed by engine id — `pocket-tts` (hyphen).
@@ -217,8 +234,13 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
         return legacy ? { [prov]: legacy } : {};
       })(),
       headers: headerRows(v.llm?.headers),
+      bodyParams: bodyParamRows(v.llm?.bodyParams),
+      toolCallBodyParams: bodyParamRows(v.llm?.toolCallBodyParams),
       compatibleMode: compatibleModeOf(v.llm?.compatibleMode),
       reasoning: !!v.llm?.reasoning,
+      reasoningEffort: normalizeReasoningEffort(v.llm?.reasoningEffort),
+      callRouting: v.llm?.callRouting === true,
+      callModels: normalizeCallModels(v.llm?.callModels),
       toolChoice: v.llm?.toolChoice === 'auto' ? 'auto' : 'required',
       pickerAgent: !!v.llm?.pickerAgent,
       trackSelection: v.llm?.trackSelection === 'shortlist' ? 'shortlist' : 'agentic',
@@ -261,8 +283,13 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
           return legacy ? { [prov]: legacy } : {};
         })(),
         headers: headerRows(v.llm?.fallback?.headers),
+        bodyParams: bodyParamRows(v.llm?.fallback?.bodyParams),
+        toolCallBodyParams: bodyParamRows(v.llm?.fallback?.toolCallBodyParams),
         compatibleMode: compatibleModeOf(v.llm?.fallback?.compatibleMode),
         reasoning: !!v.llm?.fallback?.reasoning,
+        reasoningEffort: normalizeReasoningEffort(v.llm?.fallback?.reasoningEffort),
+        callRouting: v.llm?.fallback?.callRouting === true,
+        callModels: normalizeCallModels(v.llm?.fallback?.callModels),
         toolChoice: v.llm?.fallback?.toolChoice === 'auto' ? 'auto' : 'required',
       },
     },
@@ -295,13 +322,19 @@ export function settingsForm(v: NonNullable<SettingsData['values']>): FormState 
       confidenceThreshold: String(v.embedding?.confidenceThreshold ?? 0.35),
       maxActiveLearningRounds: String(v.embedding?.maxActiveLearningRounds ?? 3),
       audioFusionWeight: String(v.embedding?.audioFusionWeight ?? 0.5),
+      audioEnergy: {
+        fillEmpty: v.embedding?.audioEnergy?.fillEmpty !== false,
+        overruleLlm: v.embedding?.audioEnergy?.overruleLlm === true,
+      },
       batchSize: String(v.embedding?.batchSize ?? 25),
       enrichment: {
         // Unset is auto, never off: loading it as false wrote false on the next
         // Library save and stopped Last.fm enrichment on a keyed install (#2233).
         lastfmTags: v.embedding?.enrichment?.lastfmTags ?? null,
         lastfmTrackTags: v.embedding?.enrichment?.lastfmTrackTags ?? false,
+        discogsTags: v.embedding?.enrichment?.discogsTags ?? false,
         lyrics: v.embedding?.enrichment?.lyrics ?? true,
+        originalYearRetryDays: String(v.embedding?.enrichment?.originalYearRetryDays ?? ORIGINAL_YEAR_RETRY_DAYS_DEFAULT),
       },
     },
     scrobble: {

@@ -1,16 +1,18 @@
 // The admin library browse panel's filter query and the Observatory's
 // wide-row projection.
 
-import { SQL_HAS_MOODS, SQL_TAIL_VOCAL_RANGES, requireDb } from './handle.js';
+import { SQL_HAS_MOODS, SQL_TAIL_VOCAL_RANGES, requireDb, wideTrackColumns } from './handle.js';
 import { instrumentalFromJson } from '../lyric-vocal.js';
 import type { FilterOpts, TrackRecord, TrackRow } from './types.js';
 import { parsePaceSpans, rowToTrack, safeParseArray } from './rows.js';
 import { refreshSearchKeys } from './search-keys.js';
+import { eraSuspectSql } from '../era-suspect.js';
 
-// SQL twin of show-filter's resolveEraYear (#842/#1418); the OR is
-// `yearUntrusted`'s composition and the two must move together.
+// SQL twin of show-filter's resolveEraYear (#842/#1418); the suspect test is
+// `yearUntrusted`'s composition (era-suspect.eraSuspectSql) and the two must
+// move together.
 export const ERA_YEAR_SQL =
-  `COALESCE(original_year, CASE WHEN is_compilation = 1 OR era_untrusted = 1 THEN NULL ELSE year END)`;
+  `COALESCE(original_year, CASE WHEN ${eraSuspectSql()} THEN NULL ELSE year END)`;
 
 // The verdict for a WHERE scan, head first: the tail can only turn a verdict vocal,
 // so outro_json, which sits past the beat grids (#1937), is read only when it can
@@ -23,9 +25,11 @@ const IS_INSTRUMENTAL_SQL = `CASE is_instrumental(vocal_ranges_json, NULL) WHEN 
 const IS_VOCAL_SQL = `CASE is_instrumental(vocal_ranges_json, NULL) WHEN 0 THEN 0
   ELSE ${TWO_WINDOW_VERDICT_SQL} END = 0`;
 
+// Which tracks a browse request names: the WHERE that filter() pages and
+// bpmHistogram() counts, so the two cannot disagree about a filter.
 // `reindexing` (set only for a query search): the stored search keys are still
 // being rebuilt after a bulk change, so the answer may be missing tracks.
-export function filter(opts: FilterOpts = {}): { total: number; rows: TrackRecord[]; reindexing?: boolean } {
+function browseWhere(opts: FilterOpts): { whereSql: string; params: unknown[]; reindexing?: boolean } {
   const moods = (opts.moods || []).filter(Boolean);
   const energy = opts.energy || null;
   const genre = opts.genre || null;
@@ -33,9 +37,6 @@ export function filter(opts: FilterOpts = {}): { total: number; rows: TrackRecor
   const yearFrom = Number.isFinite(opts.yearFrom as number) ? (opts.yearFrom as number) : null;
   const yearTo = Number.isFinite(opts.yearTo as number) ? (opts.yearTo as number) : null;
   const q = (opts.q || '').trim().toLowerCase();
-  const sort = opts.sort || 'artist';
-  const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-  const offset = Math.max(0, opts.offset ?? 0);
 
   // Tagged tracks only, else rows the metadata/analysis walk inserted show up here.
   const where: string[] = [SQL_HAS_MOODS];
@@ -78,6 +79,14 @@ export function filter(opts: FilterOpts = {}): { total: number; rows: TrackRecor
     params.push(...opts.query.params);
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  return { whereSql, params, ...(reindexing !== undefined && { reindexing }) };
+}
+
+export function filter(opts: FilterOpts = {}): { total: number; rows: TrackRecord[]; reindexing?: boolean } {
+  const sort = opts.sort || 'artist';
+  const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+  const offset = Math.max(0, opts.offset ?? 0);
+  const { whereSql, params, reindexing } = browseWhere(opts);
 
   // Mean pace in SQL so acoustic sorts page correctly; json_each over a NULL
   // column yields no rows, so AVG is NULL and the IS NULL guards below catch it.
@@ -112,17 +121,70 @@ export function filter(opts: FilterOpts = {}): { total: number; rows: TrackRecor
   ).map(r => r.id);
   if (ids.length === 0) return { total, rows: [], ...(reindexing !== undefined && { reindexing }) };
   const byId = new Map(
-    (d.prepare(`SELECT * FROM tracks WHERE id IN (${ids.map(() => '?').join(', ')})`)
+    (d.prepare(`SELECT ${wideTrackColumns(d)} FROM tracks WHERE id IN (${ids.map(() => '?').join(', ')})`)
       .all(...ids) as TrackRow[]).map(r => [r.id, r]),
   );
   const rows = ids.map(id => byId.get(id)).filter((r): r is TrackRow => r !== undefined);
   return { total, rows: rows.map(rowToTrack), ...(reindexing !== undefined && { reindexing }) };
 }
 
+// Where the tempos fall among the tracks a browse request names: a count per
+// 3-BPM step from 60 up to 180, with the rest in three named buckets. Every key
+// is always present, so the counts add up to the request's own total and a
+// client draws a fixed rail. `<60` and `180+` are the tails either side (the
+// analyzer reports 30 to 300), and `unknown` is a track with no measured tempo.
+const BPM_BUCKET_FROM = 60;
+const BPM_BUCKET_TO = 180;
+const BPM_BUCKET_STEP = 3;
+const BPM_STEPS = (BPM_BUCKET_TO - BPM_BUCKET_FROM) / BPM_BUCKET_STEP;
+// The bucket as a small integer: the step's index, -1 below the first step,
+// BPM_STEPS for the tail, and -2 for a stored tempo that is not one (`bpm > 0`,
+// as every other reader tells a measured tempo from none).
+const BPM_UNMEASURED = -2;
+const BPM_MATCHED = -3;
+const BPM_BUCKET_SQL = `CASE
+    WHEN NOT bpm > 0 THEN ${BPM_UNMEASURED}
+    WHEN bpm < ${BPM_BUCKET_FROM} THEN -1
+    WHEN bpm >= ${BPM_BUCKET_TO} THEN ${BPM_STEPS}
+    ELSE CAST((bpm - ${BPM_BUCKET_FROM}) / ${BPM_BUCKET_STEP} AS INTEGER) END`;
+
+// Never the wide rows for the tempo (#1937): the tracks are matched once, by the
+// same WHERE and so the same plan as the page's own COUNT, and the tempos are
+// then read from idx_tracks_analysed alone, which holds every measured bpm and
+// nothing else. `+rowid` is what keeps it there: a bare `rowid IN` is answered
+// by looking each match up in the table, a wide row apiece. A track with no bpm
+// is in no index entry, so `unknown` is the matched count less the measured
+// ones, which the last row carries. Exported so a test can pin the plan.
+export function bpmHistogramQuery(opts: FilterOpts = {}): { sql: string; params: unknown[] } {
+  const { whereSql, params } = browseWhere(opts);
+  const sql = `WITH matched(id) AS MATERIALIZED (SELECT rowid FROM tracks ${whereSql})
+    SELECT ${BPM_BUCKET_SQL} AS bucket, COUNT(*) AS n FROM tracks
+     WHERE bpm IS NOT NULL AND +rowid IN (SELECT id FROM matched) GROUP BY bucket
+    UNION ALL SELECT ${BPM_MATCHED}, COUNT(*) FROM matched`;
+  return { sql, params };
+}
+
+export function bpmHistogram(opts: FilterOpts = {}): Record<string, number> {
+  const { sql, params } = bpmHistogramQuery(opts);
+  const counts = requireDb().prepare(sql).all(...params) as Array<{ bucket: number; n: number }>;
+  const byBucket = new Map(counts.map(c => [c.bucket, c.n]));
+  const out: Record<string, number> = {};
+  let measured = 0;
+  const take = (key: string, bucket: number) => {
+    out[key] = byBucket.get(bucket) ?? 0;
+    measured += out[key];
+  };
+  for (let i = 0; i < BPM_STEPS; i++) take(String(BPM_BUCKET_FROM + i * BPM_BUCKET_STEP), i);
+  take('<' + BPM_BUCKET_FROM, -1);
+  take(BPM_BUCKET_TO + '+', BPM_STEPS);
+  out.unknown = Math.max(0, (byBucket.get(BPM_MATCHED) ?? 0) - measured);
+  return out;
+}
+
 // Lean row shape for the Observatory bulk endpoint. rowToTrack would JSON-parse
 // every acoustic blob (~15s synchronous at 200k tracks) for a payload needing only
 // a pace mean and a vocal flag (#723).
-interface ObservatoryTrackRow {
+export interface ObservatoryTrackRow {
   id: string;
   title: string | null;
   artist: string | null;
@@ -143,14 +205,19 @@ interface ObservatoryTrackRow {
   vocal: 'vocal' | 'instrumental' | null;
   mapX: number | null;
   mapY: number | null;
+  // The era year every era reader agrees on (ERA_YEAR_SQL), never raw `year`.
+  eraYear: number | null;
+  // OpenSubsonic's tag: true explicit, false clean, null no tag.
+  explicit: boolean | null;
 }
 
 const OBSERVATORY_COLS = `id, title, artist, album, year, genres, genre, duration_sec,
   moods, energy, source, confidence, bpm, musical_key, analysis_confidence,
-  loudness_lufs, pace_json, vocal_ranges_json, map_x, map_y,
+  loudness_lufs, pace_json, vocal_ranges_json, map_x, map_y, explicit_status,
+  ${ERA_YEAR_SQL} AS era_year,
   ${SQL_TAIL_VOCAL_RANGES} AS tail_vocal_ranges_json`;
 
-type ObservatorySourceRow = TrackRow & { tail_vocal_ranges_json: string | null };
+type ObservatorySourceRow = TrackRow & { tail_vocal_ranges_json: string | null; era_year: number | null };
 
 function vocalModeFromJson(json: string | null, tailJson: string | null): ObservatoryTrackRow['vocal'] {
   const instrumental = instrumentalFromJson(json, tailJson);
@@ -185,17 +252,16 @@ export function rowToObservatory(row: ObservatorySourceRow): ObservatoryTrackRow
     vocal: vocalModeFromJson(row.vocal_ranges_json, row.tail_vocal_ranges_json),
     mapX: row.map_x ?? null,
     mapY: row.map_y ?? null,
+    eraYear: Number.isFinite(row.era_year) && (row.era_year as number) > 0 ? row.era_year : null,
+    explicit: row.explicit_status === 'explicit' ? true : row.explicit_status === 'clean' ? false : null,
   };
 }
 
 // Every tagged track in one read: the Observatory map needs all nodes at once.
-// Ordered by id for a stable layout seed; `limit` caps a huge library and the
-// route stamps `truncated`. Separate from filter() so the 200-row browse cap
-// can't be confused with this contract.
-export function allTagged(limit?: number): ObservatoryTrackRow[] {
-  const sql =
-    `SELECT ${OBSERVATORY_COLS} FROM tracks WHERE ${SQL_HAS_MOODS} ORDER BY id` +
-    (limit && limit > 0 ? ` LIMIT ${Math.floor(limit)}` : '');
+// Ordered by id for a stable layout seed. Separate from filter() so the 200-row
+// browse cap can't be confused with this contract.
+export function allTagged(): ObservatoryTrackRow[] {
+  const sql = `SELECT ${OBSERVATORY_COLS} FROM tracks WHERE ${SQL_HAS_MOODS} ORDER BY id`;
   return (requireDb().prepare(sql).all() as ObservatorySourceRow[]).map(rowToObservatory);
 }
 
@@ -225,4 +291,26 @@ export function allTaggedSampled(max: number, totalTagged: number): ObservatoryT
   return (requireDb().prepare(sql).all(m, total) as ObservatorySourceRow[]).map(rowToObservatory);
 }
 
+// Where a track's file sits, as Navidrome reports it: the one thing that tells
+// two copies of the same song apart in the Library (same title, artist, album).
+export interface TrackFile {
+  id: string;
+  filePath: string | null;
+  fileSuffix: string | null;
+  fileSize: number | null;
+  bitRate: number | null;
+  durationSec: number | null;
+}
 
+export function trackFile(id: string): TrackFile | null {
+  const r = requireDb().prepare(
+    'SELECT id, file_path, file_suffix, file_size, bit_rate, duration_sec FROM tracks WHERE id = ?',
+  ).get(id) as {
+    id: string; file_path: string | null; file_suffix: string | null; file_size: number | null;
+    bit_rate: number | null; duration_sec: number | null;
+  } | undefined;
+  return r ? {
+    id: r.id, filePath: r.file_path, fileSuffix: r.file_suffix, fileSize: r.file_size,
+    bitRate: r.bit_rate, durationSec: r.duration_sec,
+  } : null;
+}

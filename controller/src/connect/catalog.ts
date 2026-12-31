@@ -178,27 +178,139 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
       },
       {
         method: 'GET',
+        path: '/now-playing/peaks',
+        summary: 'Waveform bars for the track a listener is hearing',
+        description:
+          'Bars from 0 to 1 across the whole file, read off the loudness curve the ' +
+          'whole-file analysis pass stored (`scale: \'loudness\'`: short-term loudness ' +
+          'as amplitude against the track\'s own loudest point; draw only scales you ' +
+          'know). Pass the `songId` the player is showing: the station answers for the ' +
+          'on-air track, one of the three before it, or the first row up next ' +
+          '(`play` says which; `next` cues are a forecast until it airs), and 409s ' +
+          'anything else. `cueInMs`/`cueOutMs` give the span of the file this play ' +
+          'airs (null: the file\'s own start or end), so the listener\'s clock is file ' +
+          'time less `cueInMs`. A track the pass has not read answers `peaks: null` ' +
+          'with a `reason` (`not-measured`, `no-curve`, `too-short`): keep your ' +
+          'stand-in. 404 only when the track is not in the library. The answer holds ' +
+          'for the whole play: it carries an ETag, so fetch it once per track, not on ' +
+          'your poll. Station-gated like `/similar-tracks`: open on a public station.',
+        auth: 'station',
+        queryParams: [
+          {
+            name: 'songId',
+            description: 'The track the player is showing (now-playing\'s `subsonic_id`). Omit for the on-air track.',
+            example: 'a1b2c3',
+          },
+          {
+            name: 'n',
+            description: 'How many bars, 1-2000 (default 200).',
+            example: '120',
+          },
+        ],
+        responseExample: {
+          id: 'a1b2c3',
+          play: 'on-air',
+          peaks: [0.12, 0.31, 0.88, 1, 0.94, 0.4],
+          durationMs: 164000,
+          scale: 'loudness',
+          cueInMs: 850,
+          cueOutMs: null,
+        },
+      },
+      {
+        method: 'GET',
         path: '/state',
         summary: 'Queue & history',
         description:
-          'The upcoming queue and recent play history, plus the active theme id and ' +
-          'station timezone. Current and upcoming items carry `duration` (playable seconds); ' +
-          'upcoming items carry `airsAt`, a live-edge forecast of when they start. Both are ' +
-          'absent when the station cannot measure them. ' +
-          'Polled by the web player every 5s alongside /now-playing. ' +
+          'The upcoming queue and recent play history, plus the station mode, the ' +
+          'active theme id and station timezone. Polled by the web player every 5s ' +
+          'alongside /now-playing. ' +
+          'Each `current`, `upcoming` and `history` row carries `qid` (the row\'s own ' +
+          'opaque id: a track id is not unique, since a block may queue one track ' +
+          'twice), `subsonic_id` (the track id, the same one /now-playing publishes), ' +
+          '`title`, `artist`, `album`, `requestedBy` (`studio` for an operator\'s ' +
+          'queue, a listener\'s name for a request, null for the AI\'s own picks), ' +
+          '`queuedAt` and `sent` (true once the row has been handed to the mixer; most ' +
+          'rows are, since the drain sends every row that has a successor). Rows that ' +
+          'have aired (`current`, `history`) add `startedAt`, `endedAt` once over, and ' +
+          '`source`: how it got on air, `ai`, `operator`, `request`, or `auto` for a ' +
+          'fallback play the queue did not send. `block` ' +
+          '(`{ id, label, index, size }`) marks a row queued by /dj/queue-block, and ' +
+          '`stemSeam: true` a row that arrives through a rendered stem blend; both are ' +
+          'absent otherwise. `current` adds `heardAt` when a between-tracks jingle ' +
+          'delayed it. Upcoming rows add `locked: true` when a pause-and-talk break or ' +
+          'a live-mic hold sits ahead of them in the mixer (no edit can move or remove ' +
+          'them), `drops` (`[{ id, kind, durationSec }]`, the operator\'s voice drops ' +
+          'and placed lines before the row, never their words), and `airsAt`, a ' +
+          'live-edge forecast of when the row starts fading in (`airsAtIs: ' +
+          '"fade-start"`; `airsAtFrom: "heard"` means the on-air clock already counts ' +
+          'any jingle). Current and upcoming rows carry `duration` (playable seconds). ' +
+          '`duration`, `airsAt` and the optional fields are absent, never zeroed, when ' +
+          'unknown. ' +
+          'Queue edits address rows by these ids: DELETE /dj/queue/:trackId takes ' +
+          '`subsonic_id` in the path and `qid` as a query parameter; POST /dj/queue/move ' +
+          'takes `qid`; every edit sends `queueRev`, the revision of the upcoming order ' +
+          'it read, as `expectRev`. ' +
+          'Top level: `queueRev`, `nextTransition` (the seam label for the next row, ' +
+          'null until it is sent), `autoPick` and `autoLink` (as they act on air), ' +
+          '`mode` (`{ mode: "auto" | "assist" | "manual", runsAs, assistAvailable }`), ' +
+          '`mic` (`{ state: "idle" | "armed" | "open", since? }`), `pickerBusy`, ' +
+          '`needsSetup`, `streamIdle` and `streamIdleWindow` (the idle pause, when no ' +
+          'one is listening), `musicStarved` and `musicStarvedSince` (the dead-air ' +
+          'guard), `theme`, `ui` (the player skin\'s switches), `lyrics.enabled`, ' +
+          '`requests`, `timezone`, `locale`, `privacy` (booleans only) and `station` ' +
+          '(`{ id, name, multiStation }`, `id` null on a single-station install). ' +
+          '`requests` says whether listener requests are open now: `{ open: true }`, or ' +
+          '`{ open: false, reason: "station" | "show", message }` with the plain-text line to show ' +
+          'in place of the request form; absent on an older controller, which means open ' +
+          '(docs/api.md, Listener requests). ' +
           'The DJ booth log is operator diagnostics and is not part of this read.',
         auth: 'none',
         responseExample: {
-          current: { title: 'Midnight City', artist: 'M83', source: 'auto', startedAt: 1720000000000 },
-          upcoming: [{
-            title: 'Open Eye Signal', artist: 'Jon Hopkins', requestedBy: 'auto',
-            duration: 468.2, airsAt: '2026-10-30T14:32:05.000Z',
+          current: {
+            qid: '7f2c91a04be3', subsonic_id: 'a1b2c3', title: 'Midnight City', artist: 'M83',
+            album: 'Hurry Up, We\'re Dreaming', requestedBy: null, source: 'ai',
+            queuedAt: '2026-10-30T14:24:10.000Z', startedAt: '2026-10-30T14:28:02.000Z',
+            sent: true, duration: 243.1,
+          },
+          upcoming: [
+            {
+              qid: '8d04e3c1f27a', subsonic_id: 'd4e5f6', title: 'Open Eye Signal', artist: 'Jon Hopkins',
+              album: 'Immunity', requestedBy: 'studio', queuedAt: '2026-10-30T14:29:40.000Z',
+              sent: true, duration: 468.2, airsAt: '2026-10-30T14:32:05.000Z',
+            },
+            {
+              qid: '91b7aa5e08d6', subsonic_id: 'g7h8i9', title: 'Teardrop', artist: 'Massive Attack',
+              album: 'Mezzanine', requestedBy: 'Sam', queuedAt: '2026-10-30T14:30:12.000Z',
+              sent: false, duration: 330.4, airsAt: '2026-10-30T14:39:43.000Z',
+            },
+          ],
+          airsAtIs: 'fade-start',
+          airsAtFrom: 'heard',
+          queueRev: '3f9a1c0b7d2e',
+          history: [{
+            qid: '6e11d8f3a90c', subsonic_id: 'j1k2l3', title: 'Nightcall', artist: 'Kavinsky', requestedBy: null,
+            source: 'ai', startedAt: '2026-10-30T14:23:55.000Z', endedAt: '2026-10-30T14:28:02.000Z',
           }],
-          history: [{ title: 'Nightcall', artist: 'Kavinsky' }],
+          nextTransition: 'Normal',
           autoPick: true,
           autoLink: true,
+          mode: { mode: 'auto', runsAs: 'auto', assistAvailable: false },
+          mic: { state: 'idle' },
+          pickerBusy: false,
+          needsSetup: false,
+          streamIdle: false,
+          streamIdleWindow: null,
+          musicStarved: false,
+          musicStarvedSince: null,
           theme: { active: 'midnight' },
+          ui: { boothBuddy: false, skin: 'classic', tuneInOverlay: true },
+          lyrics: { enabled: false },
+          requests: { open: true },
           timezone: 'Europe/London',
+          locale: 'en-GB',
+          privacy: { privatePlayer: false, listenerAuth: false },
+          station: { id: null, name: 'SUB/WAVE', multiStation: false },
         },
       },
       {
@@ -271,7 +383,8 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
         description:
           'The current DJ session header plus a bounded tail (last 120) of its ' +
           'chat-history turns ({ t, role, kind, text }). Powers the player Booth ' +
-          'feed. Returns nulls when no session is live.',
+          'feed. A spoken line the operator stopped is left out (GET /dj/session ' +
+          'has it). Returns nulls when no session is live.',
         auth: 'none',
         responseExample: {
           session: { id: 'auto:evening:nocturnal:1720000000', kind: 'auto', startedAt: 1720000000000, show: null },
@@ -376,7 +489,9 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
           'Submit a free-text request ("something slower", "play some Bowie"). ' +
           'Returns a 202 receipt with a requestId immediately; the booth resolves ' +
           'it asynchronously. Poll GET /request/:id for the result. Rate-limited ' +
-          'and paused when nobody is listening.',
+          'and paused when nobody is listening. 503 { success: false, message } while ' +
+          'requests are closed (the line GET /state → requests publishes) or nobody is ' +
+          'listening (left out of /state on purpose); show its message.',
         auth: 'none',
         mutatesAir: true,
         bodyExample: { text: 'something slower than this', name: 'alex' },
@@ -399,6 +514,66 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
           track: { title: 'Open Eye Signal', artist: 'Jon Hopkins' },
           queuePosition: 1,
           message: null,
+        },
+      },
+    ],
+  },
+  {
+    id: 'alexa',
+    label: 'Alexa Custom Skill',
+    blurb:
+          'The self-hosted Alexa Custom Skill integration. Configure the webhook in '
+          + 'your own Alexa Developer Console skill and select the stream mount Alexa '
+          + 'should play. If listener authentication is enabled, playback uses a '
+          + 'temporary signed URL; the station password is never returned.',
+    endpoints: [
+      {
+        method: 'GET',
+        path: '/alexa/connection',
+        summary: 'Alexa skill configuration',
+          description:
+            'Admin-only configuration for the deployment-owned Alexa Custom Skill. '
+          + 'Returns the station URL, webhook URL, selected stream mount, available '
+          + 'stream formats, direct-skill settings, and the signed-token lifetime. '
+          + 'Protected listener streams are supported through temporary signed URLs. '
+          + 'It never returns station passwords or Alexa credentials.',
+        auth: 'admin',
+        responseExample: {
+          station: 'Example Station',
+          streamUrl: 'https://radio.example.com/stream.mp3',
+          streamMount: '/stream.mp3',
+          streamOptions: [
+            { mount: '/stream.mp3', label: 'MP3', enabled: true },
+            { mount: '/stream.opus', label: 'Opus', enabled: false },
+            { mount: '/stream.aac', label: 'AAC', enabled: false },
+          ],
+          listenerAuth: false,
+          directSkill: { enabled: false, skillId: '', tokenTtlHours: 24 },
+        },
+      },
+      {
+        method: 'POST',
+        path: '/alexa/connection/test',
+        summary: 'Test Alexa skill connection',
+        description:
+          'Admin-only diagnostic that checks the public HTTPS origin, direct skill '
+          + 'configuration, listener accessibility (including signed access for a '
+          + 'protected stream), selected stream format, and '
+          + 'Alexa webhook reachability using the unsaved draft values in the request body.',
+        auth: 'admin',
+        bodyExample: {
+          enabled: true,
+          skillId: 'amzn1.ask.skill.example',
+          streamMount: '/stream.mp3',
+          tokenTtlHours: 24,
+        },
+        responseExample: {
+          ok: true,
+          checks: [
+            { id: 'site-url', label: 'Public URL', ok: true },
+            { id: 'stream', label: 'Public stream', ok: true },
+            { id: 'webhook', label: 'Alexa webhook', ok: true },
+          ],
         },
       },
     ],
@@ -464,7 +639,35 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
           '`{ "expectId": "<subsonic_id>" }` (the id from /now-playing) makes it a ' +
           'targeted skip: 409 with a `reason` (track-changed, jingle-on-air, ' +
           'bed-on-air, break-on-air) and nothing skipped unless that track is ' +
-          'still the one on air. No body: ends whatever is on air.',
+          'still the one on air. No body: ends whatever is on air. Either way, 409 ' +
+          'with programme-paused while the station is idle-paused or off air.',
+        auth: 'admin',
+        mutatesAir: true,
+        responseExample: { ok: true },
+      },
+      {
+        method: 'GET',
+        path: '/dj/session',
+        summary: 'Session feed for the operator',
+        description:
+          'GET /session with the spoken lines the operator stopped still in it, each ' +
+          'marked `meta.cut: true` with the length that aired as `meta.durationMs`.',
+        auth: 'admin',
+        responseExample: {
+          session: { id: 'auto:evening:nocturnal:1720000000', kind: 'auto', startedAt: 1720000000000, show: null },
+          messages: [{ t: 1720000000000, role: 'segment', kind: 'weather', text: 'Rain by six, and...', meta: { cut: true, durationMs: 2400 } }],
+        },
+      },
+      {
+        method: 'POST',
+        path: '/dj/speech/stop',
+        summary: 'Stop what the DJ is saying',
+        description:
+          'Fade out the speech on air and drop the rest of that segment. The song ' +
+          'plays on; a pause-and-talk break or an instrumental bed gives way to the ' +
+          'next song. Sound effects are left alone. No body. 409 with a `reason` ' +
+          '(no-speech, programme-paused) and nothing stopped, or 503 ' +
+          'mixer-too-old on a broadcast image without the command.',
         auth: 'admin',
         mutatesAir: true,
         responseExample: { ok: true },
@@ -475,12 +678,115 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
         summary: 'Queue an exact track',
         description:
           'Push a specific track (an id + title from /dj/search or /dj/recent) to ' +
-          'the queue. No DJ intro is generated. Bypasses the dedup guard, so a ' +
-          'deliberate manual queue always fires.',
+          'the end of the queue. No DJ intro is generated. Bypasses the dedup guard, so a ' +
+          'deliberate manual queue always fires. To make it play next, move its row ' +
+          'with POST /dj/queue/move (`to: "next"`); to take a row out, ' +
+          'DELETE /dj/queue/:trackId.',
         auth: 'admin',
         mutatesAir: true,
         bodyExample: { id: 'a1b2c3', title: 'Open Eye Signal', artist: 'Jon Hopkins', album: 'Immunity' },
         responseExample: { ok: true, queuePosition: 2, track: { title: 'Open Eye Signal', artist: 'Jon Hopkins' } },
+      },
+      {
+        method: 'POST',
+        path: '/dj/queue/move',
+        summary: 'Play next, or move a queued track',
+        description:
+          'Move one upcoming row. This is how to make a track play next: ' +
+          '`{ "qid": "<row qid>", "to": "next", "expectRev": "<queueRev>" }` puts it ' +
+          'at the front of the queue, so queue it first with /dj/queue-track and then ' +
+          'move it. `to` is also "up" or "down" (one place), or an index into ' +
+          '`upcoming` (0 first). Take `qid` and `queueRev` from GET /state. ' +
+          'One row may already have left the mixer\'s queue on its way to air: nothing ' +
+          'moves it or goes ahead of it, so "next" lands right behind it and the ' +
+          'answer says `landedAfterCommitted: true`. `moved: false` means the row was ' +
+          'already there. Rows the mixer already holds are taken back and sent again ' +
+          'in the new order. ' +
+          'Every answer, success or refusal, carries `queueRev` and `upcoming` as they ' +
+          'are now, so a client redraws from it. Refusals, with nothing moved: 409 ' +
+          '`queue-changed` (the queue is not the one `expectRev` was read from: read ' +
+          'the new order and try again), 409 `not-queued` (no upcoming row has that ' +
+          'qid: it aired or was removed), 409 `committed` (the move would touch the ' +
+          'row already on its way to air), 409 `break-armed` (a pause-and-talk break ' +
+          'or live-mic hold is in the mixer ahead of the row), 403 `ai-pick` (in Auto ' +
+          'the DJ\'s own picks keep their places: you cannot move an AI pick itself, ' +
+          'but operator rows and listener requests move past them freely; switch to ' +
+          'Manual to move AI picks too), 400 `out-of-range` (up from the top, down ' +
+          'from the bottom, or an index past the end) and 503 `mixer-busy` (the ' +
+          'mixer was busy just then: try again in a moment).',
+        auth: 'admin',
+        mutatesAir: true,
+        bodyExample: { qid: '91b7aa5e08d6', to: 'next', expectRev: '3f9a1c0b7d2e' },
+        responseExample: {
+          ok: true, moved: true, landedAfterCommitted: true, queueRev: '5c2e8f19a0b4',
+          upcoming: [
+            { qid: '8d04e3c1f27a', subsonic_id: 'd4e5f6', title: 'Open Eye Signal', artist: 'Jon Hopkins', requestedBy: 'studio', sent: true },
+            { qid: '91b7aa5e08d6', subsonic_id: 'g7h8i9', title: 'Teardrop', artist: 'Massive Attack', requestedBy: 'Sam', sent: true },
+          ],
+        },
+      },
+      {
+        method: 'DELETE',
+        path: '/dj/queue/:trackId',
+        summary: 'Remove one queued track',
+        description:
+          'Remove one not-yet-aired row from the queue. The path takes the row\'s ' +
+          '`subsonic_id` from GET /state. ' +
+          'Preferred: also send `qid` (the row\'s own id) and `expectRev` (`queueRev` ' +
+          'from the same read) as query parameters. That names exactly one row, since ' +
+          'the same track can be queued twice, and makes it a checked edit: it ' +
+          'answers `{ removed: true, queueRev, upcoming }`, and a refusal removes ' +
+          'nothing and carries `queueRev` and `upcoming` as they are now. Checked ' +
+          'refusals: 409 `queue-changed` (the queue moved since `expectRev`), 409 ' +
+          '`not-queued` (no upcoming row has that qid and track id), 409 `committed` ' +
+          '(the row has already left the mixer\'s queue on its way to air: use ' +
+          '/dj/skip once it is on), 409 `break-armed` (a pause-and-talk break or ' +
+          'live-mic hold is in the mixer ahead of it) and 503 `mixer-busy` (try again ' +
+          'in a moment). Sending only `expectRev` checks the revision but still picks ' +
+          'the first row with that track id. ' +
+          'The bare form, with no query parameters, removes the FIRST upcoming row ' +
+          'with that track id and answers `{ removed: true }`, or 409 with ' +
+          '`reason: "already-playing"` (too late: the track left the queue for air) or ' +
+          '`reason: "not-queued"` (no upcoming row has that track id). ' +
+          'Removing a row the mixer holds takes the rows behind it back and sends ' +
+          'them again, so their crossfades are sized for their new neighbours.',
+        auth: 'admin',
+        mutatesAir: true,
+        pathParams: [{ name: 'trackId', required: true, description: 'The row\'s `subsonic_id` from GET /state', example: 'g7h8i9' }],
+        queryParams: [
+          { name: 'qid', description: 'The row\'s `qid` from GET /state. Names exactly one row; preferred.', example: '91b7aa5e08d6' },
+          { name: 'expectRev', description: '`queueRev` from the same GET /state read. A stale one is refused with 409 `queue-changed`.', example: '3f9a1c0b7d2e' },
+        ],
+        responseExample: {
+          removed: true, queueRev: '5c2e8f19a0b4',
+          upcoming: [
+            { qid: '8d04e3c1f27a', subsonic_id: 'd4e5f6', title: 'Open Eye Signal', artist: 'Jon Hopkins', requestedBy: 'studio', sent: true },
+          ],
+        },
+      },
+      {
+        method: 'POST',
+        path: '/dj/queue/clear',
+        summary: 'Clear upcoming',
+        description:
+          'Remove every upcoming row that can go, as one checked edit. Body ' +
+          '`{ "expectRev": "<queueRev>" }` from GET /state. Answers ' +
+          '`{ ok, removed, kept, queueRev, upcoming }`, where `kept` lists each row ' +
+          'left in place as `{ qid, reason }`: `committed` (the row already on its way ' +
+          'to air), `listener-request` (in Auto a listener\'s request stays; in Manual ' +
+          'it is cleared too), `mixer-refused` (the mixer would not give the row back ' +
+          'just then) or `break-armed` (a pause-and-talk break or live-mic hold is ' +
+          'ahead of it). Refusals, with nothing removed and the order now: 409 ' +
+          '`queue-changed` and 503 `mixer-busy`.',
+        auth: 'admin',
+        mutatesAir: true,
+        bodyExample: { expectRev: '3f9a1c0b7d2e' },
+        responseExample: {
+          ok: true, removed: 4, kept: [{ qid: '8d04e3c1f27a', reason: 'committed' }], queueRev: '0a7d33c9e125',
+          upcoming: [
+            { qid: '8d04e3c1f27a', subsonic_id: 'd4e5f6', title: 'Open Eye Signal', artist: 'Jon Hopkins', requestedBy: 'studio', sent: true },
+          ],
+        },
       },
       {
         method: 'POST',
@@ -552,20 +858,316 @@ export const ENDPOINT_GROUPS: EndpointGroup[] = [
           'The most recently added tracks, expanded from the newest albums and ' +
           'flattened into queue-ready /dj/search-shaped objects.',
         auth: 'admin',
-        queryParams: [{ name: 'limit', description: 'How many tracks (1–50, default 20)', example: 20 }],
+        queryParams: [
+          { name: 'limit', description: 'How many tracks (1–50, default 20)', example: 20 },
+          { name: 'albums', description: 'Page by whole albums instead (1–50): adds `albums` (one header per album) and `nextOffset` to the answer, and ignores `limit`', example: 20 },
+          { name: 'offset', description: 'With `albums`: how many of the newest albums to skip (the previous answer\'s `nextOffset`)', example: 0 },
+        ],
         responseExample: {
           results: [{ id: 'd4e5f6', title: 'Tape Loop', artist: 'Morcheeba', album: 'Big Calm', year: 1998 }],
+          // Only with `albums`: one header per album, owning `trackCount` rows from `firstTrackId`.
+          albums: [{
+            id: 'al-big-calm', name: 'Big Calm', artist: 'Morcheeba', year: 1998,
+            addedAt: '2026-11-29T10:00:00Z', trackCount: 1, firstTrackId: 'd4e5f6',
+          }],
+          nextOffset: 20,
         },
       },
       {
         method: 'GET',
         path: '/dj/playlists',
-        summary: 'Navidrome playlists',
+        summary: 'Playlists',
         description:
-          'The operator\'s Navidrome playlists (id, name, songCount) — used by the ' +
-          'show editor\'s playlist-anchor picker.',
+          'The music server\'s playlists and the station\'s own (id, name, songCount, and ' +
+          '`source`: `server` or `station`) — used by the show editor\'s playlist-anchor picker.',
         auth: 'admin',
-        responseExample: { results: [{ id: 'pl-42', name: 'Late Night', songCount: 84 }] },
+        responseExample: { results: [{ id: 'pl-42', name: 'Late Night', songCount: 84, source: 'server' }] },
+      },
+    ],
+  },
+  {
+    id: 'library',
+    label: 'Library',
+    blurb:
+      'Admin-gated reads of the library: tagged tracks, the library by album ' +
+      'and by artist, what mixes after a track, and a track\'s peaks, for a ' +
+      "client that shows its own Library views. Ids are the music server's, so " +
+      'a row here feeds /dj/queue-track, /dj/queue-block and /cover/:id directly.',
+    endpoints: [
+      {
+        method: 'GET',
+        path: '/library/albums',
+        summary: 'List albums',
+        description:
+          'One row per album in the library. `coverId` is one of its track ids, ' +
+          'for /cover/:id. `durationSec` is null when any track\'s length is ' +
+          'unknown, `blockedCount` is how many of its tracks the never-play list ' +
+          'keeps off air, and `taggedAt` is the newest of its tracks\' tag times. ' +
+          'A listing can be up to 15 seconds behind a library scan.',
+        auth: 'admin',
+        queryParams: [
+          { name: 'q', description: 'Plain text over the album\'s name and its artist\'s; case and accents are ignored', example: 'immunity' },
+          { name: 'sort', description: '`recent` (default: newest tagged first), `name`, `artist` or `year` (newest first)', example: 'recent' },
+          { name: 'limit', description: 'Rows per page (1–200, default 50)', example: 50 },
+          { name: 'offset', description: 'Rows to skip', example: 0 },
+        ],
+        responseExample: {
+          total: 412,
+          rows: [{
+            id: 'al-immunity', name: 'Immunity', artist: 'Jon Hopkins', artistId: 'ar-jon-hopkins',
+            year: 2013, trackCount: 8, durationSec: 3601, coverId: 'a1b2c3', blockedCount: 0,
+            taggedAt: '2026-11-29T10:00:00.000Z',
+          }],
+        },
+      },
+      {
+        method: 'GET',
+        path: '/library/albums/:id',
+        summary: 'One album, in running order',
+        description:
+          'The album\'s row and its tracks in the record\'s own order (disc, then ' +
+          'track), the order /dj/queue-block { kind: "album", id } airs them in. ' +
+          'Each track is a Library row plus `albumId`, `artistId`, `discNumber`, ' +
+          '`trackNumber`, `likeCount` (every like, all airings; 0 when none) and ' +
+          '`likedByOperator`; a never-play track stays listed with `blockedBy` set. ' +
+          '`genres` and `moods` are the most common few among the tracks. When the ' +
+          'music server cannot be reached the tracks come by title with both ' +
+          'numbers null. 404 for an album the library does not hold.',
+        auth: 'admin',
+        pathParams: [{ name: 'id', required: true, description: 'Album id from /library/albums', example: 'al-immunity' }],
+        responseExample: {
+          album: {
+            id: 'al-immunity', name: 'Immunity', artist: 'Jon Hopkins', artistId: 'ar-jon-hopkins',
+            year: 2013, trackCount: 8, durationSec: 3601, coverId: 'a1b2c3', blockedCount: 0,
+            taggedAt: '2026-11-29T10:00:00.000Z',
+          },
+          tracks: [{
+            id: 'a1b2c3', title: 'We Disappear', artist: 'Jon Hopkins', album: 'Immunity', year: 2013,
+            originalYear: null, originalYearSource: null, isCompilation: false, eraUntrusted: false,
+            genres: ['Electronic'], genre: 'Electronic', duration: 290, moods: ['hypnotic', 'night'],
+            energy: 'medium', source: 'llm', taggedAt: '2026-11-29T10:00:00.000Z', bpm: 122,
+            musicalKey: '8A', loudnessLufs: -9.4, paceMean: 0.61, instrumental: true,
+            explicitStatus: null, albumId: 'al-immunity', artistId: 'ar-jon-hopkins', blockedBy: null,
+            discNumber: 1, trackNumber: 1, likeCount: 3, likedByOperator: true,
+          }],
+          genres: ['Electronic'],
+          moods: ['hypnotic', 'night'],
+        },
+      },
+      {
+        method: 'GET',
+        path: '/library/artists',
+        summary: 'List artists',
+        description:
+          'One row per artist who leads an album, as the music server lists its ' +
+          'artists (a joint track credit has a page but no row). `albumCount` is ' +
+          'the albums holding one of their tracks, `genres` their most common ' +
+          'three, and `coverId` (for /cover/:id) a cover of the album their tracks ' +
+          'aired from most, else of their newest.',
+        auth: 'admin',
+        queryParams: [
+          { name: 'q', description: 'Plain text over the artist\'s name; case and accents are ignored', example: 'hopkins' },
+          { name: 'sort', description: '`name` (default) or `tracks` (most tracks first)', example: 'name' },
+          { name: 'limit', description: 'Rows per page (1–200, default 50)', example: 50 },
+          { name: 'offset', description: 'Rows to skip', example: 0 },
+        ],
+        responseExample: {
+          total: 187,
+          rows: [{
+            id: 'ar-jon-hopkins', name: 'Jon Hopkins', albumCount: 3, trackCount: 27,
+            genres: ['Electronic', 'Ambient'], coverId: 'a1b2c3',
+          }],
+        },
+      },
+      {
+        method: 'GET',
+        path: '/library/artists/:id',
+        summary: 'One artist, with albums and tracks',
+        description:
+          'The artist\'s row, their albums newest first, and their tracks a page at ' +
+          'a time (album by album in that order, by title within one), with `total` ' +
+          'the full count. Each track is a Library row plus `albumId`, `artistId`, ' +
+          '`likeCount` and `likedByOperator`, and `blockedBy` when the never-play ' +
+          'list holds it. Answers for any artist id a track row carries, listed ' +
+          'or not. To queue a run of a listed artist, pass the id to ' +
+          '/dj/queue-block as { kind: "artist", id }. 404 for an unknown artist.',
+        auth: 'admin',
+        pathParams: [{ name: 'id', required: true, description: 'Artist id from /library/artists, or a track row\'s `artistId`', example: 'ar-jon-hopkins' }],
+        queryParams: [
+          { name: 'limit', description: 'Tracks per page (1–200, default 200)', example: 200 },
+          { name: 'offset', description: 'Tracks to skip', example: 0 },
+        ],
+        responseExample: {
+          artist: {
+            id: 'ar-jon-hopkins', name: 'Jon Hopkins', albumCount: 3, trackCount: 27,
+            genres: ['Electronic', 'Ambient'], coverId: 'a1b2c3',
+          },
+          albums: [{
+            id: 'al-immunity', name: 'Immunity', artist: 'Jon Hopkins', artistId: 'ar-jon-hopkins',
+            year: 2013, trackCount: 8, durationSec: 3601, coverId: 'a1b2c3', blockedCount: 0,
+            taggedAt: '2026-11-29T10:00:00.000Z',
+          }],
+          tracks: [{
+            id: 'a1b2c3', title: 'We Disappear', artist: 'Jon Hopkins', album: 'Immunity', year: 2013,
+            originalYear: null, originalYearSource: null, isCompilation: false, eraUntrusted: false,
+            genres: ['Electronic'], genre: 'Electronic', duration: 290, moods: ['hypnotic', 'night'],
+            energy: 'medium', source: 'llm', taggedAt: '2026-11-29T10:00:00.000Z', bpm: 122,
+            musicalKey: '8A', loudnessLufs: -9.4, paceMean: 0.61, instrumental: true,
+            explicitStatus: null, albumId: 'al-immunity', artistId: 'ar-jon-hopkins', blockedBy: null,
+            likeCount: 3, likedByOperator: true,
+          }],
+          total: 27,
+        },
+      },
+      {
+        method: 'GET',
+        path: '/library/browse',
+        summary: 'List and search tagged tracks',
+        description:
+          'One page of the tagged library, filtered and searched. `q` is the ' +
+          'Library query language (`live`, `artist:="ABBA"`, `genre:jazz ' +
+          'year:[1960 TO 1969]`, `bpm:[110 TO 140]`); text that is not a valid ' +
+          'query is searched as plain text and `queryError` says why. Each row ' +
+          'carries its tags and analysis, `explicitStatus` (`explicit`, `clean`, or ' +
+          'null when the file has no advisory tag, which is not "clean"), ' +
+          '`likeCount` (every like, all airings; 0 when none), `likedByOperator`, ' +
+          'and `blockedBy` when the never-play list holds it. `stats` counts the ' +
+          'whole tagged library, except `stats.byBpm`, sent only with `byBpm=1`: ' +
+          'the tempos of the tracks this request\'s filters and search find, with ' +
+          'the search\'s own `bpm:` term left out, so a histogram behind a BPM ' +
+          'range shows what the range would narrow. It counts per 3-BPM step ' +
+          '(`"60"` is 60 up to 63, on to `"177"`), with `<60`, `180+` and `unknown` ' +
+          '(no measured tempo) beside them; every key is always present.',
+        auth: 'admin',
+        queryParams: [
+          { name: 'q', description: 'Search text or a Library query', example: 'genre:electronic bpm:[110 TO 140]' },
+          { name: 'moods', description: 'Any of these moods, comma-separated', example: 'night,hypnotic' },
+          { name: 'energy', description: '`low`, `medium` or `high`', example: 'medium' },
+          { name: 'genre', description: 'A genre, exactly as the library spells it', example: 'Electronic' },
+          { name: 'vocal', description: '`vocal` or `instrumental`', example: 'instrumental' },
+          { name: 'yearFrom', description: 'Earliest era year', example: 2010 },
+          { name: 'yearTo', description: 'Latest era year', example: 2019 },
+          { name: 'sort', description: '`artist` (default), `title`, `year`, `taggedAt`, `bpm`, `loudness` or `pace`', example: 'artist' },
+          { name: 'limit', description: 'Rows per page (1–200, default 50)', example: 50 },
+          { name: 'offset', description: 'Rows to skip', example: 0 },
+          { name: 'byBpm', description: '`1` to add `stats.byBpm`, the tempo counts for a BPM histogram', example: 1 },
+        ],
+        responseExample: {
+          total: 27,
+          rows: [{
+            id: 'a1b2c3', title: 'We Disappear', artist: 'Jon Hopkins', album: 'Immunity', year: 2013,
+            originalYear: null, originalYearSource: null, isCompilation: false, eraUntrusted: false,
+            genres: ['Electronic'], genre: 'Electronic', duration: 290, moods: ['hypnotic', 'night'],
+            energy: 'medium', source: 'llm', taggedAt: '2026-11-29T10:00:00.000Z', bpm: 122,
+            musicalKey: '8A', loudnessLufs: -9.4, paceMean: 0.61, instrumental: true,
+            explicitStatus: null, blockedBy: null, likeCount: 3, likedByOperator: true,
+          }],
+          queryError: null,
+          readsAs: 'genre electronic (or a kind of electronic) · bpm 110–140',
+          searched: 'genre:electronic bpm:[110 TO 140]',
+          reindexing: false,
+          moodVocab: ['calm', 'hypnotic', 'night'],
+          stats: {
+            total: 4210,
+            byMood: { night: 912, hypnotic: 301 },
+            byEnergy: { low: 1400, medium: 1900, high: 910 },
+            byGenre: { Electronic: 640 },
+            byBpm: { '60': 0, '63': 1, '120': 9, '123': 11, '126': 4, '177': 0, '<60': 0, '180+': 1, unknown: 2 },
+            updatedAt: '2026-11-29T10:00:00.000Z',
+          },
+        },
+      },
+      {
+        method: 'GET',
+        path: '/library/mixes',
+        summary: 'What mixes after a track',
+        description:
+          'The library ranked by how well each track plays after `after`, best ' +
+          'first, on the tempo and key score the DJ\'s own picks and crossfades ' +
+          'use. `fit` runs 5 (tempo within 3 % and the same key) to 1, and ' +
+          '`closeEnough` says whether it is 3 or better: a list with no such row ' +
+          'has nothing close enough, so a client reads the flag rather than ' +
+          'copying the line. `deltaBpm` is ' +
+          'the tempo difference as the track plays, and `factor` what its tempo ' +
+          'was multiplied by to get there: 2 is a half-time track, 0.5 a ' +
+          'double-time one. `keySteps` counts steps on the Camelot wheel, and ' +
+          '`why` says both in words. `against` is what the rows were ranked ' +
+          'against: the target\'s tempo and the key it ends in. The target and ' +
+          'each row are Library rows, with `likeCount` and `likedByOperator`. ' +
+          'Only tracks with a related tempo are listed, and never the target, a ' +
+          'never-play track or the station archive. Each recording is listed ' +
+          'once: a copy of a song on another album (same title and artist, case ' +
+          'and accents aside, length within 2 seconds) is left out, the ' +
+          'better-ranked copy kept, the plain edition when two tie, and a copy ' +
+          'of the target never listed. When the ' +
+          'target has no measured tempo or key, `analysed` is false, `missing` ' +
+          'names which, and `rows` is empty. 404 for a track the library does ' +
+          'not hold.',
+        auth: 'admin',
+        queryParams: [
+          { name: 'after', required: true, description: 'Id of the track to mix out of', example: 'a1b2c3' },
+          { name: 'limit', description: 'Rows to answer (1–200, default 40)', example: 40 },
+        ],
+        responseExample: {
+          target: {
+            id: 'a1b2c3', title: 'Open Eye Signal', artist: 'Jon Hopkins', album: 'Immunity', year: 2013,
+            originalYear: null, originalYearSource: null, isCompilation: false, eraUntrusted: false,
+            genres: ['Electronic'], genre: 'Electronic', duration: 468, moods: ['hypnotic', 'night'],
+            energy: 'medium', source: 'llm', taggedAt: '2026-11-29T10:00:00.000Z', bpm: 122,
+            musicalKey: '8A', loudnessLufs: -9.4, paceMean: 0.61, instrumental: true, explicitStatus: null, blockedBy: null,
+            likeCount: 1, likedByOperator: false,
+          },
+          analysed: true,
+          missing: [],
+          against: { bpm: 122, key: '8A' },
+          rows: [{
+            id: 'd4e5f6', title: 'Kerala', artist: 'Bonobo', album: 'Migration', year: 2017,
+            originalYear: null, originalYearSource: null, isCompilation: false, eraUntrusted: false,
+            genres: ['Electronic'], genre: 'Electronic', duration: 238, moods: ['hypnotic', 'bright'],
+            energy: 'medium', source: 'llm', taggedAt: '2026-11-29T10:00:00.000Z', bpm: 124,
+            musicalKey: '9A', loudnessLufs: -8.7, paceMean: 0.66, instrumental: true, explicitStatus: null, blockedBy: null,
+            likeCount: 3, likedByOperator: true,
+            fit: 4, closeEnough: true, compat: 0.92, deltaBpm: 2, factor: 1, keySteps: 1, why: '+2 BPM · 8A to 9A',
+          }],
+        },
+      },
+      {
+        method: 'GET',
+        path: '/library/track/:id/peaks',
+        summary: 'Peaks for a waveform scrubber',
+        description:
+          'A track drawn as `n` bars from 0 to 1, left to right across ' +
+          '`durationMs`, to sit under a seek bar. `scale` names what a bar ' +
+          'measures: `loudness` is the track\'s loudness second by second (the ' +
+          'loudest moment is 1, 6 dB under it is 0.5, silence is 0), so the bars ' +
+          'show its shape rather than each drum hit. `rms` is the finer series ' +
+          'for a close view (the loudest 25 ms in each bar, against the track\'s ' +
+          'loudest 25 ms), and it does show the hits. `from` and `to` pick a ' +
+          'stretch of the track, and the answer then says which in `fromMs` and ' +
+          '`toMs`. Ask for more bars than the loudness has points there (one a ' +
+          'second) and you get `rms`, with its frame length as `frameMs`, on a ' +
+          'track measured for it; otherwise `loudness`. Without `from` or `to` ' +
+          'it is always `loudness`, whatever `n` is; `from=0` asks for the ' +
+          'whole track as a stretch. ' +
+          'They come from the whole-file loudness measurement the analyzer ' +
+          'stores; nothing is decoded for this call. A track that measurement ' +
+          'has not read answers `{ id, peaks: null, reason }` with reason ' +
+          '`not-measured`, `no-curve` or `too-short` (under 3 seconds). 400 for a ' +
+          'range that is not whole milliseconds, ends before it starts, or ' +
+          'starts past the end; 404 for an id the library does not hold.',
+        auth: 'admin',
+        pathParams: [{ name: 'id', required: true, description: 'Track id from any library listing', example: 'a1b2c3' }],
+        queryParams: [
+          { name: 'n', description: 'How many bars (1–2000, default 200)', example: 200 },
+          { name: 'from', description: 'Start of the stretch, in whole ms (default: the start of the track)', example: 60_000 },
+          { name: 'to', description: 'End of the stretch, in whole ms (default, and at most: the end of the track)', example: 75_000 },
+        ],
+        responseExample: {
+          id: 'a1b2c3',
+          peaks: [0.071, 0.224, 0.447, 0.562, 0.794, 1, 0.891, 0.708, 0.316, 0.05],
+          durationMs: 290_133,
+          scale: 'loudness',
+        },
       },
     ],
   },
@@ -716,7 +1318,7 @@ export const MCP_TOOLS: McpToolDoc[] = [
   { name: 'subwave_similar_tracks', title: 'Tracks that sound like this', description: 'CLAP sound-alike neighbours for a seed track.', endpoint: 'GET /similar-tracks', auth: 'station' },
   { name: 'subwave_queue_track', title: 'Queue an exact track', description: 'Push a specific track to the queue.', endpoint: 'POST /dj/queue-track', auth: 'admin', mutatesAir: true },
   { name: 'subwave_queue_block', title: 'Queue an album or artist block', description: 'Queue a whole album, or a run of tracks by one artist, in one action.', endpoint: 'POST /dj/queue-block', auth: 'admin', mutatesAir: true },
-  { name: 'subwave_skip_track', title: 'Skip the track', description: 'Force-end the current track. Optional expectId skips only that track, refusing if it has ended or a jingle, bed or break is on air instead.', endpoint: 'POST /dj/skip', auth: 'admin', mutatesAir: true },
+  { name: 'subwave_skip_track', title: 'Skip the track', description: 'Force-end the current track. Optional expectId skips only that track, refusing if it has ended or a jingle, bed or break is on air instead. Refused while the programme is paused.', endpoint: 'POST /dj/skip', auth: 'admin', mutatesAir: true },
   { name: 'subwave_dj_announce', title: 'DJ announce', description: 'Make the DJ speak text on air.', endpoint: 'POST /dj/say', auth: 'admin', mutatesAir: true },
   { name: 'subwave_dj_segment', title: 'DJ segment', description: 'Fire a canned voice segment.', endpoint: 'POST /dj/segment', auth: 'admin', mutatesAir: true },
   { name: 'subwave_list_skills', title: 'List skills', description: 'The DJ\'s skill-segment catalogue.', endpoint: 'GET /dj/skills', auth: 'admin' },

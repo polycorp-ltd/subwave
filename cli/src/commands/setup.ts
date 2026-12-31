@@ -2,7 +2,6 @@
 // init scaffolds the filesystem and writes the boot .env; setup configures an
 // already-RUNNING stack through the live controller. Probes warn, never fail.
 
-import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
   getLegacyControllerEnv,
@@ -10,12 +9,15 @@ import {
   getRootEnv,
   getRootEnvExample,
   parseEnvFile,
+  readEnvValue,
   readSetupConfig,
+  runInherited,
   writeEnvFile,
   have,
 } from '../util.ts';
 import { detectCompose, getComposeFiles, webBaseFor, streamUrlFor, apiBaseFor, type ComposeEnv } from '../compose.ts';
 import { dockerDaemonOk } from '../docker.ts';
+import { reportDockerProblem } from '../docker-problem.ts';
 import { makeClient } from '../api.ts';
 import {
   probeSubsonic,
@@ -69,8 +71,10 @@ export async function runSetupCommand(): Promise<void> {
   // Cold-start is `subwave start`'s job, not ours.
   const current = detectCompose();
   if (current.env === 'down') {
-    err('Stack is not running.');
-    muted('→ Run `subwave start` first, then re-run `subwave setup`.');
+    if (!reportDockerProblem()) {
+      err('Stack is not running.');
+      muted('→ Run `subwave start` first, then re-run `subwave setup`.');
+    }
     process.exit(2);
   }
   const mode = current.env;
@@ -190,6 +194,8 @@ async function collectNavidrome(): Promise<NavidromeCreds> {
     header('Navidrome (Subsonic API)');
     muted('tip: a dedicated Navidrome user that can only access the libraries you');
     muted('want on air keeps audiobooks and seasonal collections off the stream');
+    muted('on Jellyfin, Plex or a source plugin instead? choose it in the web wizard');
+    muted('(/onboarding) or Admin → Music source after this step');
     url = exitIfCancelled(await p.text({
       message: 'Navidrome URL',
       initialValue: url,
@@ -280,7 +286,7 @@ async function detectOllamaUrl(): Promise<string | null> {
 const DJ_BRAIN_BASE_URL = 'https://my.getsubwave.com/v1';
 type LlmOption = { value: LlmProvider | 'later' | 'dj-brain'; label: string; hint: string };
 const DJ_BRAIN_OPTION: LlmOption = {
-  value: 'dj-brain', label: 'SUB/WAVE DJ Brain — hosted', hint: 'no model to run — one key from my.getsubwave.com/brain, from £5/mo',
+  value: 'dj-brain', label: 'SUB/WAVE DJ Brain — hosted', hint: 'no model to run — one key from my.getsubwave.com/brain, from $6/mo',
 };
 // The catalogue by group (on your network, then vendors, then gateways), with
 // DJ Brain offered right after the Ollama default.
@@ -473,10 +479,14 @@ async function runBashSetup(env: NodeJS.ProcessEnv): Promise<void> {
   // scripts/ dir, so inline the one step that matters: state/ writable by every
   // container UID (they vary, hence 777).
   const { isCloneMode } = await import('../home.ts');
+  // Same precedence as compose: a shell export, else the install's .env. A
+  // relative path is relative to the install, as compose resolves it.
+  const stateDirRaw =
+    env.STATE_DIR?.trim() || readEnvValue(getRootEnv(), 'STATE_DIR');
+  const stateDir = resolve(getSubwaveHome(), stateDirRaw || 'state');
   if (!isCloneMode(getSubwaveHome())) {
     header('State directory perms (standalone install)');
     const { chmodSync, mkdirSync } = await import('node:fs');
-    const stateDir = env.STATE_DIR ?? resolve(getSubwaveHome(), 'state');
     mkdirSync(stateDir, { recursive: true });
     try {
       chmodSync(stateDir, 0o777);
@@ -489,21 +499,16 @@ async function runBashSetup(env: NodeJS.ProcessEnv): Promise<void> {
   }
 
   header('Bootstrapping state dirs + studio audio (scripts/setup.sh)');
-  await new Promise<void>((resolveP, reject) => {
-    const child = spawn('bash', ['scripts/setup.sh'], {
-      cwd: getSubwaveHome(),
-      env,
-      stdio: 'inherit',
-    });
-    child.on('exit', (code) => {
-      if (code === 0) resolveP();
-      else reject(new Error(`scripts/setup.sh exited ${code}`));
-    });
-  }).catch((e) => {
-    err(e.message);
+  const code = await runInherited('bash', ['scripts/setup.sh'], {
+    cwd: getSubwaveHome(),
+    // setup.sh reads STATE_DIR from its environment only.
+    env: stateDirRaw ? { ...env, STATE_DIR: stateDir } : env,
+  });
+  if (code !== 0) {
+    err(`scripts/setup.sh exited ${code}`);
     muted('Resolve and re-run setup.');
     process.exit(1);
-  });
+  }
 }
 
 async function renderJingles(composeFile: string, env: NodeJS.ProcessEnv): Promise<void> {
@@ -515,18 +520,12 @@ async function renderJingles(composeFile: string, env: NodeJS.ProcessEnv): Promi
   }
 
   header('Rendering jingles');
-  await new Promise<void>((resolveP) => {
-    const child = spawn('bash', ['scripts/generate-jingles.sh'], {
-      cwd: getSubwaveHome(),
-      env: { ...env, COMPOSE_FILE: composeFile },
-      stdio: 'inherit',
-    });
-    child.on('exit', (code) => {
-      if (code === 0) ok('jingles rendered.');
-      else warn(`jingle script exited ${code} — you can re-run it later via \`scripts/generate-jingles.sh\``);
-      resolveP();
-    });
+  const code = await runInherited('bash', ['scripts/generate-jingles.sh'], {
+    cwd: getSubwaveHome(),
+    env: { ...env, COMPOSE_FILE: composeFile },
   });
+  if (code === 0) ok('jingles rendered.');
+  else warn(`jingle script exited ${code} — you can re-run it later via \`scripts/generate-jingles.sh\``);
 }
 
 // Persist through /onboarding/save (the browser wizard's endpoint) so the

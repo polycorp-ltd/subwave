@@ -32,19 +32,25 @@ const artistReplies = new Map<string, Reply>();
 const failOnce = new Set<string>();
 const asked: Array<{ url: string; query: URLSearchParams; at: number }> = [];
 const embedded: string[] = [];
+// The tagger's user prompts, as the fixture LLM received them (#2281).
+const tagPrompts: string[] = [];
 let textDim = 768;
 
 const app = express();
 app.use(express.json());
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
-  if (url.pathname.startsWith('/library/')) return app(req, res);
+  if (url.pathname.startsWith('/library/') || url.pathname.startsWith('/settings')) return app(req, res);
   if (url.pathname.startsWith('/lastfm/')) return answerLastfm(req.url || '', url.searchParams, res);
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
   res.setHeader('content-type', 'application/json');
   if (url.pathname === '/v1/chat/completions') {
+    tagPrompts.push((body.messages ?? [])
+      .filter((m: { role?: string }) => m.role === 'user')
+      .map((m: { content?: unknown }) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n'));
     return res.end(JSON.stringify(chatCompletion({
       message: { role: 'assistant', content: null, tool_calls: [{ id: 'tag', type: 'function', function: {
         name: body.tool_choice?.function?.name ?? body.tools?.[0]?.function?.name ?? 'emit',
@@ -104,12 +110,18 @@ const db = await import('../src/music/library-db.js');
 const library = await import('../src/music/library.js');
 const settings = await import('../src/settings.js');
 const lastfm = await import('../src/music/lastfm.js');
-const { createLastfmPacer } = await import('../src/music/lastfm-pacer.js');
+const { createLastfmPacer, _setPacerDefaultsForTests } = await import('../src/music/lastfm-pacer.js');
+// A pass's own pacer waits 260 ms between requests and 5 s after a failure. The
+// fake answers at once, so only the test that pins the pace keeps them.
+const FAST_PACER = { minGapMs: 1, failureBackoffMs: 1, rateLimitBackoffMs: 1, maxBackoffMs: 4 };
+_setPacerDefaultsForTests(FAST_PACER);
 const { compileRules, ruleMatches } = await import('../src/music/blocklist-rules.js');
 const { selectTrackTagIds } = await import('../src/music/enrich-scope.js');
 const { phaseEnrich, backfillLastfmTrackTags } = await import('../src/music/tag-library/enrich.js');
 const { router: maintenanceRoutes } = await import('../src/routes/library/maintenance.js');
+const { router: settingsRoutes } = await import('../src/routes/settings/core.js');
 app.use(maintenanceRoutes);
+app.use(settingsRoutes);
 await settings.load();
 await library.load();
 textDim = db.getEmbeddingDim() ?? 768;
@@ -134,7 +146,10 @@ beforeEach(async () => {
   failOnce.clear();
   asked.length = 0;
   embedded.length = 0;
+  tagPrompts.length = 0;
   process.env.LASTFM_API_KEY = 'fixture-key';
+  // A refusal is remembered for the process, and every test starts unrefused.
+  lastfm.forgetLastfmRefusal();
   await setTrackTags(true);
 });
 
@@ -488,7 +503,9 @@ test('a failed call is not memoised: one blip must not cost an artist\'s other r
   assert.equal(db.idsNeedingLastfmTrackTags().length, 1, 'only the row that hit the blip is still owed');
 });
 
-test('the pass stays at about 4 requests a second across its pool', async () => {
+test('the pass stays at about 4 requests a second across its pool', async (t) => {
+  _setPacerDefaultsForTests(null);
+  t.after(() => _setPacerDefaultsForTests(FAST_PACER));
   for (let i = 0; i < 9; i++) {
     seed(`t${i}`, `Artist ${i}`, `Song ${i}`);
   }
@@ -525,6 +542,227 @@ test('a bad key is an outage, not a library of misses', async () => {
   artistReplies.set('Act', { status: 403, body: { error: 10, message: 'Invalid API key' } });
   await phaseEnrich([], false);
   assert.equal(row('a').lastfmTrackTagsAt, null);
+});
+
+// ---- a key Last.fm refuses ----
+
+// What a key without Pro gets since 1 December 2026, for every method but scrobbling.
+const proRequired: Reply = {
+  status: 403,
+  body: { message: 'Pro Required - The owner of this API key must have an active Pro subscription to call this method', error: 33 },
+};
+
+// The console lines and the panel events a call printed.
+async function captured(run: () => Promise<unknown>) {
+  const lines: string[] = [];
+  const { log, warn } = console;
+  console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+  console.warn = (...args: unknown[]) => { lines.push(args.join(' ')); };
+  try {
+    await run();
+  } finally {
+    console.log = log;
+    console.warn = warn;
+  }
+  const events = lines
+    .filter(l => l.startsWith('[event] '))
+    .map(l => JSON.parse(l.slice('[event] '.length)) as { kind: string; text: string });
+  return { lines: lines.filter(l => !l.startsWith('[event] ') && !l.startsWith('[progress] ')), events };
+}
+
+function seedRefusedLibrary(reply: Reply) {
+  const ids: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    const artist = `Artist ${i % 4}`;
+    seed(`r${i}`, artist, `Song ${i}`, { tags: ['kept'], vector: true });
+    trackReplies.set(`${artist}|Song ${i}`, reply);
+    artistReplies.set(artist, reply);
+    ids.push(`r${i}`);
+  }
+  return ids;
+}
+
+test('a key Last.fm refuses stops the track pass at its first request, stamps nothing, and says why once', async () => {
+  seedRefusedLibrary(proRequired);
+  const { lines, events } = await captured(() => phaseEnrich([], false));
+  assert.equal(asked.length, 1, `${asked.length} requests with a refused key`);
+  assert.equal(db.idsNeedingLastfmTrackTags().length, 12, 'nothing is stamped');
+  for (let i = 0; i < 12; i++) assert.deepEqual(row(`r${i}`).lastfmTags, ['kept']);
+  assert.deepEqual(db.textVectorDirtyIds(), []);
+  const refused = lines.filter(l => l.includes('Last.fm refused the API key'));
+  assert.deepEqual(refused, [
+    '[tag] Last.fm refused the API key: since 1 December 2026 Last.fm requires a Pro subscription on the key owner’s '
+      + 'account for tag lookups (scrobbling still works). Tags skipped; subscribe to Last.fm Pro, or turn Last.fm tags '
+      + 'off in Settings → Library tagger and turn on Tags from Discogs there (a free Discogs token, no subscription).',
+  ]);
+  assert.deepEqual(lines.filter(l => l.startsWith('[lastfm]')), [], 'no line per lookup');
+  assert.equal(events.filter(e => e.kind === 'warning' && e.text.startsWith('Last.fm refused the API key')).length, 1);
+  assert.deepEqual(events.filter(e => e.text.startsWith('Last.fm track tags')), [], 'no tally of a pass that never ran');
+  const summary = events.find(e => e.text.startsWith('Metadata fetched'));
+  assert.equal(summary?.kind, 'warning', 'the step ends on a warning');
+  assert.match(summary!.text, /\(Last\.fm tags skipped, /);
+});
+
+test('a key Last.fm refuses stops the artist lookups too, across the whole pool', async () => {
+  await setTrackTags(false);
+  const ids = seedRefusedLibrary({ status: 403, body: { error: 10, message: 'Invalid API key' } });
+  // Re-enriched, so every row asks for its artist again.
+  const { lines, events } = await captured(() => phaseEnrich(ids, true));
+  assert.equal(asked.length, 1, `${asked.length} requests with a refused key`);
+  assert.equal(artistAsks().length, 1);
+  for (const id of ids) {
+    assert.deepEqual(row(id).lastfmTags, ['kept']);
+    assert.equal(row(id).lastfmTrackTagsAt, null);
+  }
+  assert.deepEqual(lines.filter(l => l.startsWith('[lastfm]')), []);
+  const refused = events.filter(e => e.text.startsWith('Last.fm refused the API key'));
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].kind, 'warning');
+  assert.match(refused[0].text, /does not recognise it as a valid API key\. Tags skipped; check the API key in Settings/);
+});
+
+// #2401: on Auto, a key without Pro is set, so every run would ask Last.fm once
+// more and warn once more to learn nothing new.
+test('a key refused by an earlier run is not asked again, and the run says so once, not as a warning', async () => {
+  seedRefusedLibrary(proRequired);
+  await captured(() => phaseEnrich([], false));
+  assert.equal(asked.length, 1);
+  assert.equal(lastfm.rememberedLastfmRefusal(), 'pro-required');
+
+  asked.length = 0;
+  const { lines, events } = await captured(() => phaseEnrich([], false));
+  assert.equal(asked.length, 0, `${asked.length} requests with a key refused before`);
+  assert.equal(db.idsNeedingLastfmTrackTags().length, 12, 'still owed, so a key that works later backfills them');
+  for (let i = 0; i < 12; i++) assert.deepEqual(row(`r${i}`).lastfmTags, ['kept']);
+  assert.deepEqual(events.filter(e => e.kind === 'warning'), [], 'no warning for what the last run already said');
+  const said = events.filter(e => e.text.startsWith('Last.fm tags skipped. Last.fm refused this API key earlier'));
+  assert.equal(said.length, 1);
+  assert.equal(said[0].kind, 'info');
+  assert.match(said[0].text, /until the key is re-entered and saved in Settings → Listeners → Last\.fm, or the controller restarts/);
+  assert.match(said[0].text, /turn on Tags from Discogs/);
+  const summary = events.find(e => e.text.startsWith('Metadata fetched'));
+  assert.equal(summary?.kind, 'info');
+  assert.match(summary!.text, /\(Last\.fm tags skipped, /);
+  assert.deepEqual(lines.filter(l => l.startsWith('[lastfm]')), []);
+});
+
+test('a run that never asks Last.fm says nothing about a refused key', async () => {
+  seedRefusedLibrary(proRequired);
+  await captured(() => phaseEnrich([], false));
+  db.requireDb().exec('DELETE FROM tracks;');
+  asked.length = 0;
+  const { events } = await captured(() => phaseEnrich([], false));
+  assert.equal(asked.length, 0);
+  assert.deepEqual(events.filter(e => e.text.includes('refused')), []);
+});
+
+test('another key is asked as usual, and saving the refused key asks it again', async () => {
+  seedRefusedLibrary(proRequired);
+  await captured(() => phaseEnrich([], false));
+  assert.equal(lastfm.rememberedLastfmRefusal(), 'pro-required');
+  process.env.LASTFM_API_KEY = 'another-key';
+  assert.equal(lastfm.rememberedLastfmRefusal(), null, 'only the key Last.fm refused is held back');
+  process.env.LASTFM_API_KEY = 'fixture-key';
+  assert.equal(lastfm.rememberedLastfmRefusal(), 'pro-required');
+
+  // The owner takes Pro and saves the same key again (Settings → Listeners → Last.fm).
+  trackReplies.clear();
+  artistReplies.clear();
+  const saved = await realFetch(`${base}/settings/secrets`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Basic ${Buffer.from('test:test').toString('base64')}` },
+    body: JSON.stringify({ LASTFM_API_KEY: 'fixture-key' }),
+  });
+  assert.equal(saved.status, 200, await saved.text());
+  assert.equal(lastfm.rememberedLastfmRefusal(), null);
+  asked.length = 0;
+  await captured(() => phaseEnrich([], false));
+  assert.ok(asked.length > 0, 'asked again');
+  assert.equal(db.idsNeedingLastfmTrackTags().length, 0, 'and the owed rows are answered');
+});
+
+test('a Last.fm key saved through the Listeners form is asked again too', async () => {
+  seedRefusedLibrary(proRequired);
+  await captured(() => phaseEnrich([], false));
+  assert.equal(lastfm.rememberedLastfmRefusal(), 'pro-required');
+  const auth = { 'content-type': 'application/json', authorization: `Basic ${Buffer.from('test:test').toString('base64')}` };
+  // A save that leaves the key alone keeps the refusal.
+  let r = await realFetch(`${base}/settings`, {
+    method: 'POST', headers: auth, body: JSON.stringify({ scrobble: { lastfm: { username: 'someone' } } }),
+  });
+  assert.equal(r.status, 200, await r.text());
+  assert.equal(lastfm.rememberedLastfmRefusal(), 'pro-required');
+  r = await realFetch(`${base}/settings`, {
+    method: 'POST', headers: auth, body: JSON.stringify({ scrobble: { lastfm: { apiKey: 'fixture-key' } } }),
+  });
+  assert.equal(r.status, 200, await r.text());
+  delete process.env.LASTFM_API_KEY;
+  try {
+    // Env wins over the saved key, so read the refusal against the saved one.
+    assert.equal(lastfm.rememberedLastfmRefusal(), null);
+  } finally {
+    process.env.LASTFM_API_KEY = 'fixture-key';
+  }
+  assert.equal(lastfm.rememberedLastfmRefusal(), null);
+});
+
+test('retag with a key refused earlier sends nothing and still says why', async () => {
+  await retagReady();
+  seed('a', 'Act', 'Song', { tags: ['rock', 'indie'] });
+  trackReplies.set('Act|Song', proRequired);
+  artistReplies.set('Act', proRequired);
+  await captured(() => retag('a', 'Act', 'Song'));
+  asked.length = 0;
+  const { lines } = await captured(() => retag('a', 'Act', 'Song'));
+  assert.deepEqual(methods(), []);
+  assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
+  const said = lines.filter(l => l.includes('Last.fm refused this API key earlier'));
+  assert.equal(said.length, 1);
+  assert.match(said[0], /^\[warn\] \/library\/retag a: Last\.fm tags skipped\. /);
+});
+
+test('a refused key is only a refusal from the first reply on: an answered key asks as before', async () => {
+  const gate = lastfm.createLastfmKeyGate();
+  assert.equal(await gate.admit(), true);
+  let second = false;
+  const waiting = gate.admit().then((ok) => { second = ok; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second, false, 'held behind the first request');
+  gate.settle(null);
+  await waiting;
+  assert.equal(second, true);
+  assert.equal(await gate.admit(), true, 'open for the rest of the pass');
+  gate.settle('suspended');
+  assert.equal(await gate.admit(), false, 'a later refusal still closes it');
+  assert.equal(gate.refusal, 'suspended');
+});
+
+test('an outage on the first request does not hold the pool back to one', async () => {
+  const gate = lastfm.createLastfmKeyGate();
+  artistReplies.set('A', { status: 503, raw: 'down' });
+  assert.deepEqual(await lastfm.getArtistTopTags('A', { gate }), []);
+  assert.equal(gate.refusal, null);
+  const both = await Promise.all([gate.admit(), gate.admit()]);
+  assert.deepEqual(both, [true, true]);
+});
+
+// The first admitted request holds every other lookup in the pass until it
+// settles, so a throw between admit and the reply must still settle the gate.
+test('a first request that throws before it is sent still lets the waiting lookups go', async () => {
+  artistReplies.set('B', tagReply('Rock'));
+  const within = <T>(p: Promise<T>) => Promise.race([
+    p,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('a waiting lookup hung')), 2000).unref()),
+  ]);
+
+  // Building the request throws: the artist name cannot be made a string.
+  const gate = lastfm.createLastfmKeyGate();
+  const unbuildable = { trim: () => 'Poison', toString: () => { throw new Error('unbuildable'); } } as unknown as string;
+  const first = lastfm.getArtistTopTags(unbuildable, { gate });
+  const waiting = lastfm.getArtistTopTags('B', { gate });
+  await assert.rejects(first, /unbuildable/);
+  assert.deepEqual(await within(waiting), ['rock']);
+  assert.equal(gate.refusal, null);
 });
 
 // A pass ends after six failures in a row, and a failed row stays owed for good.
@@ -638,6 +876,42 @@ test('turning it off and re-enriching puts artist tags back, and the row is owed
   assert.deepEqual(row('a').lastfmTags, ['shoegaze', 'rock', 'indie']);
 });
 
+// The artist-only lookup answers [] for an outage and for an act with no tags
+// alike, so with track tags off only tags replace the list (#2295).
+test('--re-enrich with track tags off during an artist outage keeps the list and its stamp (#2295)', async () => {
+  seed('a', 'Act', 'Song', { tags: ['shoegaze', 'rock'] });
+  db.recordLastfmTrackTags('a', { tags: ['shoegaze', 'rock'], answered: true });
+  const stamp = row('a').lastfmTrackTagsAt;
+  assert.ok(stamp);
+  await setTrackTags(false);
+  artistReplies.set('Act', { status: 503, raw: 'down' });
+  await phaseEnrich(['a'], true);
+  assert.deepEqual(artistAsks(), ['Act']);
+  assert.deepEqual(row('a').lastfmTags, ['shoegaze', 'rock']);
+  assert.equal(row('a').lastfmTrackTagsAt, stamp);
+});
+
+test('--re-enrich with track tags off keeps the list through an answer with no tags (#2295)', async () => {
+  seed('a', 'Act', 'Song', { tags: ['rock', 'indie'] });
+  await setTrackTags(false);
+  artistReplies.set('Act', tagReply());
+  await phaseEnrich(['a'], true);
+  assert.deepEqual(artistAsks(), ['Act']);
+  assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
+});
+
+test('--re-enrich with Last.fm tags off keeps the stored list (#2295)', async () => {
+  await settings.update({ embedding: { enrichment: { lastfmTags: false, lyrics: true } } });
+  try {
+    seed('a', 'Act', 'Song', { tags: ['rock', 'indie'] });
+    await phaseEnrich(['a'], true);
+    assert.equal(asked.length, 0);
+    assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
+  } finally {
+    await coldLoadSettings({});
+  }
+});
+
 test('rewriting the same list keeps the stamp', () => {
   seed('a', 'Act', 'Song', { tags: ['rock'] });
   db.recordLastfmTrackTags('a', { tags: ['rock'], answered: true });
@@ -678,13 +952,13 @@ test('a row with no vector is never marked', async () => {
 test('a v33 database gains the column on its next open, with every row owed', async () => {
   seed('a', 'Act', 'Song', { tags: ['rock'] });
   const raw = db.requireDb();
-  assert.equal(raw.pragma('user_version', { simple: true }), 36);
+  assert.equal(raw.pragma('user_version', { simple: true }), 38);
   raw.exec('ALTER TABLE tracks DROP COLUMN lastfm_track_tags_at');
   raw.pragma('user_version = 33');
   const dim = db.getEmbeddingDim()!;
   db.close();
   await db.open({ embeddingDim: dim, adoptStoredDim: true });
-  assert.equal(db.requireDb().pragma('user_version', { simple: true }), 36);
+  assert.equal(db.requireDb().pragma('user_version', { simple: true }), 38);
   assert.equal(row('a').lastfmTrackTagsAt, null);
   assert.deepEqual(row('a').lastfmTags, ['rock']);
   assert.deepEqual(db.idsNeedingLastfmTrackTags(), ['a']);
@@ -786,6 +1060,24 @@ test('retag during a Last.fm failure keeps the list and stays owed', async () =>
   assert.match(embedded.at(-1)!, /Last\.fm: rock, indie/);
 });
 
+test('retag with a key Last.fm refuses sends one request, keeps the list, stamps nothing and says why', async () => {
+  await retagReady();
+  seed('a', 'Act', 'Song', { tags: ['rock', 'indie'] });
+  trackReplies.set('Act|Song', proRequired);
+  artistReplies.set('Act', proRequired);
+  const { lines } = await captured(() => retag('a', 'Act', 'Song'));
+  assert.deepEqual(methods(), ['track.getTopTags']);
+  assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
+  assert.equal(row('a').lastfmTrackTagsAt, null);
+  assert.deepEqual(lines.filter(l => l.includes('Last.fm refused')), [
+    '[warn] /library/retag a: Last.fm refused the API key: since 1 December 2026 Last.fm requires a Pro subscription on '
+      + 'the key owner’s account for tag lookups (scrobbling still works). Tags skipped; subscribe to Last.fm Pro, or '
+      + 'turn Last.fm tags off in Settings → Library tagger and turn on Tags from Discogs there (a free Discogs token, '
+      + 'no subscription).',
+  ]);
+  assert.deepEqual(lines.filter(l => l.startsWith('[lastfm]')), []);
+});
+
 test('retag with the setting off is one artist call and no stamp, as it always was', async () => {
   await retagReady();
   await setTrackTags(false);
@@ -795,4 +1087,72 @@ test('retag with the setting off is one artist call and no stamp, as it always w
   assert.deepEqual(methods(), ['artist.getTopTags']);
   assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
   assert.equal(row('a').lastfmTrackTagsAt, null);
+});
+
+test('retag with track tags off keeps the stored list and its stamp when the artist lookup answers nothing (#2295)', async () => {
+  await retagReady();
+  seed('a', 'Act', 'Song', { tags: ['shoegaze', 'rock'] });
+  db.recordLastfmTrackTags('a', { tags: ['shoegaze', 'rock'], answered: true });
+  const stamp = row('a').lastfmTrackTagsAt;
+  assert.ok(stamp);
+  await setTrackTags(false);
+  artistReplies.set('Act', { status: 503, raw: 'down' });
+  await retag('a', 'Act', 'Song');
+  assert.deepEqual(methods(), ['artist.getTopTags']);
+  assert.deepEqual(row('a').lastfmTags, ['shoegaze', 'rock']);
+  assert.equal(row('a').lastfmTrackTagsAt, stamp, 'a failure stamps nothing and clears nothing');
+  assert.match(embedded.at(-1)!, /Last\.fm: shoegaze, rock/);
+  assert.match(tagPrompts.at(-1)!, /Last\.fm: shoegaze, rock$/m, 'the tagger hears the kept tags');
+});
+
+test('retag with track tags on keeps the list through an answer with no tags, and stamps it (#2295)', async () => {
+  await retagReady();
+  seed('a', 'Act', 'Song', { tags: ['rock', 'indie'] });
+  trackReplies.set('Act|Song', tagReply());
+  artistReplies.set('Act', tagReply());
+  await retag('a', 'Act', 'Song');
+  assert.deepEqual(methods().sort(), ['artist.getTopTags', 'track.getTopTags']);
+  assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
+  assert.ok(row('a').lastfmTrackTagsAt, 'a genuine answer stamps, even one with nothing on it');
+  assert.match(tagPrompts.at(-1)!, /Last\.fm: rock, indie$/m);
+});
+
+test('retag with Last.fm enrichment off keeps the stored list (#2295)', async () => {
+  await retagReady();
+  await settings.update({ embedding: { enrichment: { lastfmTags: false, lyrics: true, originalYear: false } } });
+  try {
+    seed('a', 'Act', 'Song', { tags: ['rock', 'indie'] });
+    await retag('a', 'Act', 'Song');
+    assert.deepEqual(methods(), [], 'no Last.fm call is made');
+    assert.deepEqual(row('a').lastfmTags, ['rock', 'indie']);
+    assert.match(embedded.at(-1)!, /Last\.fm: rock, indie/);
+    assert.match(tagPrompts.at(-1)!, /Last\.fm: rock, indie$/m, 'Off stops the fetching, not what was fetched');
+  } finally {
+    await coldLoadSettings({});
+  }
+});
+
+// ---- the retag route's evidence line (#2281) ----
+
+test('retag hands the model the stored measurements and the tags it just fetched, and stamps it measured', async () => {
+  await retagReady();
+  trackReplies.set('Act|Song', tagReply('shoegaze'));
+  seed('a', 'Act', 'Song');
+  db.upsertTrackAnalysis('a', { bpm: 74, musicalKey: '8A', loudnessLufs: -17, vocalRanges: [{ startMs: 0, endMs: 60_000 }] });
+  await retag('a', 'Act', 'Song');
+  const prompt = tagPrompts.at(-1)!;
+  assert.match(prompt, /\n {3}Sound: slow tempo, minor key, vocals \| Last\.fm: shoegaze, rock, indie$/m);
+  assert.doesNotMatch(prompt, /74|-17|LUFS/, 'no raw BPM and no loudness');
+  assert.equal(row('a').taggedMeasured, true);
+});
+
+test('retag of an unmeasured track still gives its tags, and stamps it blind', async () => {
+  await retagReady();
+  await setTrackTags(false);
+  seed('a', 'Act', 'Song');
+  await retag('a', 'Act', 'Song');
+  const prompt = tagPrompts.at(-1)!;
+  assert.doesNotMatch(prompt, /Sound:/);
+  assert.match(prompt, /\n {3}Last\.fm: rock, indie$/m);
+  assert.equal(row('a').taggedMeasured, false);
 });

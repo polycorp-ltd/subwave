@@ -8,7 +8,8 @@
 import { knownTrackLengthSeconds } from '../../music/track-duration.js';
 import * as settings from '../../settings.js';
 import { DRAIN_DEADLINE_SEC, playableDurationSec } from '../drain-policy.js';
-import type { QueueItem, Track } from './types.js';
+import { letterScript, writtenWithoutSpaces } from '../../util/script-leak-policy.js';
+import type { LinkRow, QueueItem, Track } from './types.js';
 import type { HostSpeechStamp } from '../session.js';
 import type { TransitionEffect } from '../../settings/vocab.js';
 
@@ -16,6 +17,7 @@ interface TransitionItem {
   track: Track;
   sent?: boolean;
   stemSeam?: boolean;
+  stemBlend?: { kind?: string } | null;
 }
 
 // Human-readable description of the NEXT FINALISED seam the operator will
@@ -32,7 +34,7 @@ export function nextTransitionLabel(
   incoming: TransitionItem | null | undefined,
 ): string | null {
   if (!incoming || incoming.sent !== true) return null;
-  if (incoming.stemSeam) return 'Stem blend';
+  if (incoming.stemSeam) return outgoing?.stemBlend?.kind === 'stem-beats' ? 'Stem Beats' : 'Stem blend';
   // radio.liq reads liq_show_fade off the OUTGOING track and disarms all six
   // gestures, on both sides of the seam: what airs is the plain crossfade.
   if (outgoing?.track.showFade) return 'Normal';
@@ -271,6 +273,41 @@ export function linkClockDrifted(clockAtMs: number | null | undefined, nowMs: nu
   return Math.abs(nowMs - clockAtMs) > LINK_CLOCK_DRIFT_TOLERANCE_SEC * 1000;
 }
 
+// The same drop, judged at the bed commit, where it is a forecast (#2525). A
+// bed is committed at drain time, a track or more before its seam, and the
+// link it carries is judged by linkClockDrifted only once the bed is on air:
+// a link already drifted at the commit is dropped under its bed, which then
+// airs with nobody talking. So the commit asks first, against the moment the
+// link WOULD air over its bed: the item's running-order fade-start
+// (`airsInSec`, which is when the bed's marker fires, since the bed takes the
+// item's seam) plus the entry cross the link is held for (onBedStarted).
+//
+// Returns the signed drift in seconds (forecast air moment less the stamp,
+// positive when the seam lands later) when it is past tolerance, else null,
+// so the caller's verdict and its log line read one number. An unknown
+// forecast (`airsInSec` null) or no stamp is not drift: the bed goes ahead and
+// the air-time check stays the guard, as before. A seam that moves AFTER the
+// commit (a fade or skip during the predecessor) is beyond this check; the
+// bed then airs naked.
+//
+// A drifted answer is final for the link, not only for the bed: the caller
+// drops the line there. Declining the bed alone would leave the line to
+// linkClockDrifted at the item's own start, which is entryCrossSec earlier
+// than the moment judged here, so a seam landing 90 - entryCross to 90 s late
+// would pass that second look and air the line unbedded over the song's
+// opening vocal, the trample the bed was wanted to prevent.
+export function bedLinkClockDriftSec(
+  clockAtMs: number | null | undefined,
+  { nowMs, airsInSec, entryCrossSec }: { nowMs: number; airsInSec: number | null | undefined; entryCrossSec: number },
+): number | null {
+  if (typeof clockAtMs !== 'number' || !Number.isFinite(clockAtMs)) return null;
+  if (typeof airsInSec !== 'number' || !Number.isFinite(airsInSec)) return null;
+  const entry = Number.isFinite(entryCrossSec) && entryCrossSec > 0 ? entryCrossSec : 0;
+  const airMs = nowMs + (Math.max(0, airsInSec) + entry) * 1000;
+  if (!linkClockDrifted(clockAtMs, airMs)) return null;
+  return Math.round((airMs - clockAtMs) / 1000);
+}
+
 // The other half of the rule above: what an enqueued item's `linkClockAt` may
 // be set to. `linkClockDrifted` can only honour "a link written under a clock
 // ban is never dropped" if the stamp is withheld at the point the item is
@@ -391,10 +428,11 @@ export function sleep(ms: number) {
 }
 
 // Do two track refs point at the same song? Used by the stale back-announce
-// guard. Prefer the Subsonic id when both carry one (the reliable key); fall
-// back to a normalised title match for auto-playlist tracks that reach the
-// watcher without an id.
-function sameTrack(
+// guard, and by the held track-tied segment's (segment-position-policy.ts).
+// Prefer the Subsonic id when both carry one (the reliable key); fall back to a
+// normalised title match for auto-playlist tracks that reach the watcher
+// without an id.
+export function sameTrack(
   a: { id?: string | null; title?: string | null } | null,
   b: { id?: string | null; title?: string | null } | null,
 ): boolean {
@@ -409,15 +447,94 @@ function sameTrack(
 // ("here's something new") from one that back-announces a specific track ("that
 // was Blue Monday by New Order"). The ≥4-char floor keeps a tiny/common title
 // ("OK", "Go", "Up") from matching incidental words in unrelated patter.
+//
+// `whole` asks for whole words instead, for the rows a request intro's prompt
+// saw behind it (`linkSeen`, #2610): the line is judged against several of
+// them at once, so a name inside a longer word would trip it far more often
+// ("Home" in "homeward", "Rain" in "train"). The substring test stays for
+// linkPrev, links and request intros alike, because it also catches a name
+// said with an inflected ending ("Po Radioheadu", "После Сплина"), which a
+// word test cannot tell from a longer word. A linkSeen row named that way airs.
+// Neither test can tell a title that is itself a common word from that word
+// ("welcome home" names "Home").
 function mentionsTrack(
   text: string | null | undefined,
   track: { title?: string | null; artist?: string | null } | null,
+  { whole = false }: { whole?: boolean } = {},
 ): boolean {
   const hay = (text || '').toLowerCase();
   if (!hay || !track) return false;
   const t = (track.title || '').toLowerCase().trim();
   const a = (track.artist || '').toLowerCase().trim();
-  return (t.length >= 4 && hay.includes(t)) || (a.length >= 4 && hay.includes(a));
+  const names = (name: string) => (whole ? namesWhole(hay, name) : hay.includes(name));
+  return (t.length >= 4 && names(t)) || (a.length >= 4 && names(a));
+}
+
+// Does `name` occur in `line` with a word edge on both sides? Both are lower
+// case already. Every occurrence is tried, so "homeward home" still names
+// "Home".
+function namesWhole(line: string, name: string): boolean {
+  const first = String.fromCodePoint(name.codePointAt(0)!);
+  const last = codePointBefore(name, name.length);
+  for (let at = line.indexOf(name); at !== -1; at = line.indexOf(name, at + 1)) {
+    const end = at + name.length;
+    if (at > 0 && joinsWord(codePointBefore(line, at), first)) continue;
+    if (end < line.length && joinsWord(last, String.fromCodePoint(line.codePointAt(end)!))) continue;
+    return true;
+  }
+  return false;
+}
+
+function codePointBefore(s: string, at: number): string {
+  const low = s.charCodeAt(at - 1);
+  return at >= 2 && low >= 0xdc00 && low <= 0xdfff ? s.slice(at - 2, at) : s.slice(at - 1, at);
+}
+
+// Do two adjacent characters sit inside one word? Only when both are letters,
+// digits or marks, and neither belongs to a script written without spaces
+// between words (Chinese, Japanese, Korean, Thai, …), where a name runs
+// straight into the next word, a particle included («Goon Squadに», «Goon
+// Squad를»). A change of script is an edge too: a Hebrew or Arabic particle
+// glued in front of a Latin name («לRadiohead») and a Cyrillic case ending
+// after one («Radioheadа») are grammar the station already keeps
+// (util/script-leak-policy.ts), and the name is still said. A digit, a mark
+// or a letter of an unknown script joins any other word character, as \b
+// would, except a letter of a script written without spaces.
+const WORD_CHAR = /[\p{L}\p{N}\p{M}]/u;
+
+function joinsWord(a: string, b: string): boolean {
+  if (!WORD_CHAR.test(a) || !WORD_CHAR.test(b)) return false;
+  const sa = letterScript(a);
+  const sb = letterScript(b);
+  if (writtenWithoutSpaces(sa) || writtenWithoutSpaces(sb)) return false;
+  return sa === sb || sa === null || sb === null;
+}
+
+// What the stale-link guard is handed about a line. Its rows, and the track
+// that really played first, may be full Tracks; only a LinkRow's fields are
+// read.
+type StaleLinkItem = {
+  linkPrev?: Partial<LinkRow> | null;
+  linkSeen?: readonly (Partial<LinkRow> | null | undefined)[] | null;
+  introScript?: string | null;
+  track?: { title?: string | null; artist?: string | null } | null;
+};
+
+// Is this upcoming row one a listener request intro's prompt shows the model,
+// so the line is judged against it (`linkSeen`, #2610)? The AI's own picks,
+// whose notes the request agent's session window carries, and listener
+// requests, whose words it carries. An operator's row is never described
+// there: a track or a block queued by hand (a block alone can queue 30 rows),
+// or a steer's opening track. Judging the line against titles it was never
+// shown drops good intros on common words: "Hello Jas…" with Adele's "Hello"
+// in a block, "tonight" with Kings of Leon's "Tonight", "request train" with
+// Train. The track on air is always shown (the agent's tail names it), so
+// queue.requestIntroAhead() takes it without asking this.
+export function requestIntroSeesRow(
+  item: Pick<QueueItem, 'aiPicked' | 'requestedBy' | 'operator' | 'block' | 'steer'> | null | undefined,
+): boolean {
+  if (!item || item.operator === true || item.block || item.steer) return false;
+  return item.aiPicked === true || !!item.requestedBy;
 }
 
 // Should airIntro DROP this item's intro/link as a stale back-announce? Links
@@ -428,16 +545,74 @@ function mentionsTrack(
 // just before it — the off-by-one a listener request causes when it slips ahead
 // of the pick after the link was rendered. A forward-looking link (doesn't name
 // the previous track) always airs, even if a request jumped ahead, so there's no
-// silent hand-off. Items with no linkPrev (request intros) always air too. Pure
-// + exported so the guard is unit-pinned (scripts/stale-link.test.ts) without
+// silent hand-off. Items with no linkPrev always air too.
+//
+// A listener request's intro is covered the same way (#2595): push() stamps
+// its linkPrev with the row it queued behind, because the model can name that
+// row although it is told not to, and a queue move or remove can then take it
+// away before the request airs. It is judged against the other rows its
+// prompt showed it behind it as well (`linkSeen`, #2610): the track on air,
+// and each queued AI pick and listener request (requestIntroSeesRow), so
+// "that was X, and now…" written with Y and Z still to play first is caught.
+// Each row is judged the same way, on whole words (mentionsTrack); the one
+// that really plays first never trips it. An item without linkSeen (a link,
+// or a request saved before #2610) is judged on linkPrev alone, as before.
+//
+// Naming a row's artist says nothing stale when that artist is this item's
+// own ("here's more Elvis Costello"; a request for the same artist as the
+// track ahead of it is common) or the true predecessor's ("Nick Lowe there,
+// …" after Nick Lowe, with another of his tracks also seen): then only the
+// row's TITLE names it. And a row that is another version of this item's own
+// song (the same title: a cover queued ahead of the request) is never named,
+// by title or artist: "Leonard Cohen's Hallelujah" over Jeff Buckley's is the
+// song's credit, not a back-announce (util/request-claim.ts reads a cover the
+// same way). The title is all it compares, so an unrelated song of the same
+// name is skipped too, its artist included (Wilson Phillips' "Hold On" ahead
+// of a request for Alabama Shakes'), which is the trade for not reading a
+// cover's credit as stale.
+//
+// Returns the row the line names, for the booth log, else null. Pure +
+// exported so the guard is unit-pinned (scripts/stale-link.test.ts) without
 // touching disk or TTS.
-export function shouldDropStaleLink(
-  item: { linkPrev?: { id?: string | null; title?: string | null; artist?: string | null } | null; introScript?: string | null } | null,
-  predecessor: { id?: string | null; title?: string | null } | null,
-): boolean {
-  if (!item?.linkPrev) return false;
-  if (sameTrack(item.linkPrev, predecessor)) return false;   // names the right track → fine
-  return mentionsTrack(item.introScript, item.linkPrev);     // wrong predecessor — only drop if it's actually named
+export function staleLinkNamed(
+  item: StaleLinkItem | null,
+  predecessor: Partial<LinkRow> | null,
+): Partial<LinkRow> | null {
+  if (!item?.linkPrev) return null;
+  const seen = Array.isArray(item.linkSeen) ? item.linkSeen : [];
+  const rows = [
+    { row: item.linkPrev, whole: false },
+    ...seen.map(row => ({ row, whole: true })),
+  ];
+  for (const { row, whole } of rows) {
+    if (!row) continue;
+    if (sameTrack(row, predecessor)) continue;   // the track that really plays first
+    if (sameTitle(row.title, item.track?.title)) continue;
+    const titleOnly = sharesArtist(row.artist, item.track?.artist)
+      || sharesArtist(row.artist, predecessor?.artist);
+    if (mentionsTrack(item.introScript, titleOnly ? { title: row.title } : row, { whole })) return row;
+  }
+  return null;
+}
+
+export function shouldDropStaleLink(item: StaleLinkItem | null, predecessor: Partial<LinkRow> | null): boolean {
+  return staleLinkNamed(item, predecessor) !== null;
+}
+
+function sameTitle(a: string | null | undefined, b: string | null | undefined): boolean {
+  const x = (a || '').toLowerCase().trim();
+  return !!x && x === (b || '').toLowerCase().trim();
+}
+
+// Do two artist credits name the same act? One containing the other counts
+// ("Elvis Costello" and "Elvis Costello & The Attractions"), on the same
+// four-character floor mentionsTrack applies, so a short credit can't match
+// incidentally.
+function sharesArtist(a: string | null | undefined, b: string | null | undefined): boolean {
+  const x = (a || '').toLowerCase().trim();
+  const y = (b || '').toLowerCase().trim();
+  if (x.length < 4 || y.length < 4) return false;
+  return x.includes(y) || y.includes(x);
 }
 
 // Ordinary speech explicitly owned by the live show's host becomes obsolete
@@ -517,10 +692,12 @@ export function boundaryCarriesTrackVoice(
     // matter — links and request intros are both track-tied and unmovable.
     introKind?: string | null;
     introAired?: boolean;
-    linkPrev?: { id?: string | null; title?: string | null; artist?: string | null } | null;
+    linkPrev?: Partial<LinkRow> | null;
+    linkSeen?: readonly (Partial<LinkRow> | null | undefined)[] | null;
+    track?: { title?: string | null; artist?: string | null } | null;
     linkClockAt?: number | null;
   } | null | undefined,
-  predecessor: { id?: string | null; title?: string | null } | null,
+  predecessor: Partial<LinkRow> | null,
   opts: { voiceAllowed?: boolean; wavExists?: (path: string) => boolean; nowMs?: number } = {},
 ): boolean {
   if (!item) return false;
@@ -671,4 +848,284 @@ export function requestWaitClause(input: {
   return label
     ? ` We're playing ${label} right through first, so yours is about ${wait} away.`
     : ` There's a fair bit queued ahead of it — about ${wait} away.`;
+}
+
+// The running-order clock's seam rule: how the start of INCOMING relates to
+// the end of the playable span before it (`outgoingEndSec`, seconds from now).
+// A track's start is the moment its fade in begins, which is what the watcher
+// later stamps as its startedAt (now-playing.json comes from `music_meta`, the
+// pre-cross capture, so it flips as `cross` starts pulling the track in).
+//
+// What the mixer does at each seam:
+//   * an ordinary seam, a show-change cut (#1574) and a pair blend overlap by
+//     the OUTGOING track's own cross stamp, which governs its exit (radio.liq
+//     CROSS STAMPS), else the station crossfade. A show cut is a plain fade on
+//     that same stamp; the cut itself is already in the outgoing's cue out;
+//   * a bed or a pause-and-talk silence REPLACES the seam: it is fed over the
+//     outgoing's exit and the incoming fades in over its tail, and its stored
+//     delay (bedDelaySec, pauseDelaySec) is already net of both overlaps, so
+//     the incoming starts at the outgoing's end plus that delay. A bed's delay
+//     nets the outgoing's own stamp (maybePushBed's entryCrossSec). A pause's
+//     nets the STATION crossfade, which sizes the silence as a safe upper
+//     bound (maybePushPauseTalk), while the mixer overlaps the silence by the
+//     outgoing's own stamp, so the shortfall between the two is added back;
+//   * a stem-blend clip carries the INCOMING track's own title and id
+//     (subsonic.getClipUri), so the incoming is stamped as started when the
+//     clip fades in: an ordinary overlap on the outgoing's stamp (the clip's
+//     lead). The clip's own length is the incoming's, and `stemClipExtraSec`
+//     adds it to that track's span.
+// Not counted, because the queue cannot see them: a jingle the mixer's rotate
+// or an operator press puts between two songs (a jingle seam is a `sequence`,
+// with no overlap), and a mixer whose crossfade differs from the saved one
+// until /restart-mixer (a pause armed before a crossfade change is judged on
+// the new figure too). And one the queue cannot see YET: an unsent outgoing
+// track carries no cross stamp until its own drain writes one, so the seam
+// behind it is judged on the station crossfade. Every stamp is capped at that
+// figure (music/mix.ts), so a row behind an unsent track reads early by what
+// its stamp turns out to fall short, never late.
+//   * a whole-track grid cross (grid-transition-policy.ts, kind cross or loop)
+//     shortens the outgoing's exit to start on a downbeat. The drain records
+//     the proposal as `gridCrossSec`, and the overlap is the shorter of it and
+//     the stamp, because the mixer takes the shorter (radio.liq cross_stamps).
+//     The mixer applies it only after its hash proof, and reports what it
+//     applied in now-playing.json as the track starts; the watcher drops a
+//     proposal the mixer did not take, so the forecast follows the seam.
+export function seamStartSec(
+  outgoingEndSec: number,
+  outgoing: Pick<QueueItem, 'track' | 'gridCrossSec'> | null | undefined,
+  incoming: Pick<QueueItem, 'bedded' | 'pauseDelaySec' | 'bedDelaySec'>,
+  stationCrossSec: number,
+): number {
+  const hidden = (Number(incoming.bedDelaySec) || 0) + (Number(incoming.pauseDelaySec) || 0);
+  const overlap = exitOverlapSec(outgoing, stationCrossSec);
+  if (incoming.pauseDelaySec != null) {
+    return outgoingEndSec + hidden + Math.max(0, stationOverlapSec(stationCrossSec) - overlap);
+  }
+  if (incoming.bedded) return outgoingEndSec + hidden;
+  return outgoingEndSec - overlap + hidden;
+}
+
+// How long OUTGOING's exit overlaps whatever follows it: its own stamp when it
+// carries one, else the station crossfade. Unknown outgoing (an untracked
+// auto.m3u play) carries no stamp, so the mixer uses its crossfade there too.
+export function exitOverlapSec(
+  outgoing: Pick<QueueItem, 'track' | 'gridCrossSec'> | null | undefined,
+  stationCrossSec: number,
+): number {
+  const own = outgoing?.track?.crossSec;
+  const stamp = typeof own === 'number' && Number.isFinite(own) && own >= 0 ? own : stationOverlapSec(stationCrossSec);
+  const grid = outgoing?.gridCrossSec;
+  return typeof grid === 'number' && Number.isFinite(grid) && grid > 0 && grid < stamp ? grid : stamp;
+}
+
+// How long OUTGOING still sounds once INCOMING has started: what seamStartSec
+// takes off that seam, read back from it so a drawing of the two can never
+// disagree with the forecast. A bed or a pause-and-talk silence before INCOMING
+// overlaps nothing, because INCOMING starts after OUTGOING has ended. An
+// unknown INCOMING is an ordinary seam. The admin desk overlaps two tracks by
+// this (routes/mixing-desk.ts, visual-events).
+export function seamOverlapSec(
+  outgoing: Pick<QueueItem, 'track' | 'gridCrossSec'> | null | undefined,
+  incoming: Pick<QueueItem, 'bedded' | 'pauseDelaySec' | 'bedDelaySec'> | null | undefined,
+  stationCrossSec: number,
+): number {
+  const next = incoming ?? {};
+  const hidden = (Number(next.bedDelaySec) || 0) + (Number(next.pauseDelaySec) || 0);
+  return Math.max(0, hidden - seamStartSec(0, outgoing, next, stationCrossSec));
+}
+
+// The grid cross a started track keeps: the drain's proposal only when the
+// mixer reported applying that same figure (now-playing.json gridCrossSec,
+// written to three decimals). A failed proof reports 0 and an older mixer
+// reports nothing; either way the exit falls back to the track's own stamp.
+export function keptGridCrossSec(proposedSec: number | undefined, reported: unknown): number | undefined {
+  if (proposedSec == null) return undefined;
+  return typeof reported === 'number' && Math.abs(reported - proposedSec) < 0.002 ? proposedSec : undefined;
+}
+
+function stationOverlapSec(stationCrossSec: number): number {
+  return Number.isFinite(stationCrossSec) && stationCrossSec > 0 ? stationCrossSec : 0;
+}
+
+// Seconds a stem-blend clip adds to the span of the track it leads into. The
+// clip fades in over the outgoing's exit overlap (its stamp, the clip's lead;
+// when the incoming is stamped as started) and the incoming's own file fades in
+// over the clip's last `lead`, so the file starts `clipSec - lead` after that
+// stamp. 0 without a measured clip length. The incoming's cue in skips what
+// the clip played, but only once its own drain stamps it: until then
+// `pendingStemCueInSec` is that part, still inside its playable span.
+// The clip's outgoing-only lead belongs to the departing track for a split
+// handoff. Older single-file clips still put the whole render on the incoming clock.
+export function stemOutgoingLeadSec(item: Pick<QueueItem, 'stemBlend'> | null | undefined): number {
+  const blend = item?.stemBlend;
+  if (!blend?.leadPath || !blend.entryPath) return 0;
+  const timing = blend.beatsPlayback?.timing;
+  return timing ? timing.incomingEntryFrame / timing.sampleRate : blend.regular?.handover?.lineEndsSec ?? 0;
+}
+
+export function stemClipExtraSec(
+  outgoing: Pick<QueueItem, 'track' | 'stemBlend'> | null | undefined,
+  incoming: Pick<QueueItem, 'stemSeam'>,
+  stationCrossSec: number,
+): number {
+  const clipSec = Number((outgoing?.stemBlend as { clipSec?: unknown } | null | undefined)?.clipSec);
+  if (!incoming.stemSeam || !Number.isFinite(clipSec) || clipSec <= 0) return 0;
+  return Math.max(0, clipSec - stemOutgoingLeadSec(outgoing) - exitOverlapSec(outgoing, stationCrossSec));
+}
+
+// The head of a stem-seam track the clip already plays, while its own cue in
+// is unstamped. The pair's drain sets `stemCueInSec` when it arms the blend,
+// and the track's own drain folds it into `cueInSec` (with the silence trim's);
+// between the two, `playableSecOf` still counts the whole file, so a clock that
+// also adds the clip must take this off or the seam is counted twice.
+export function pendingStemCueInSec(
+  incoming: Pick<QueueItem, 'stemSeam' | 'stemCueInSec' | 'cueInSec'>,
+): number {
+  if (!incoming.stemSeam || incoming.cueInSec != null) return 0;
+  const cue = Number(incoming.stemCueInSec);
+  return Number.isFinite(cue) && cue > 0 ? cue : 0;
+}
+
+// What stem clips add to ITEM's time on air beyond its own file's span: the clip
+// it came in through, on air under its own title from its start stamp
+// (`headSec`), and the part of the clip it leaves in before the next song is
+// heard (`tailSec`). PRECEDING is the row that aired before it.
+export interface StemClips { headSec: number; tailSec: number }
+export function stemClips(
+  preceding: Parameters<typeof stemClipExtraSec>[0],
+  item: Pick<QueueItem, 'stemSeam' | 'stemBlend'>,
+  stationCrossSec: number,
+): StemClips {
+  return { headSec: stemClipExtraSec(preceding, item, stationCrossSec), tailSec: stemOutgoingLeadSec(item) };
+}
+
+// Seconds ITEM is on air from its start stamp, or null when no clip adds to its
+// playable span (or that is unknown). Published beside `duration`, never in
+// place of it: consoles add the clips to `duration` themselves.
+export function onAirSecWith(
+  playableSec: number | null | undefined,
+  item: Parameters<typeof pendingStemCueInSec>[0],
+  clips: StemClips,
+): number | null {
+  const extra = clips.headSec + clips.tailSec;
+  if (playableSec == null || !(extra > 0)) return null;
+  return Math.max(0, playableSec - pendingStemCueInSec(item)) + extra;
+}
+
+// When a track after a between-tracks jingle is first HEARD, as ms past its
+// start stamp (#2519). The mixer stamps the incoming track (now-playing.json,
+// and the watcher's `startedAt` a tick later) as the outgoing track's closing
+// seam is fed, but a jingle seam is a `sequence` with no overlap: the outgoing
+// track's buffered tail plays out alone, then the jingle, and only then the
+// track (skip-policy.ts records the order measured on Liquidsoap 2.4.6). So the
+// track is first heard at the jingle marker's own feed stamp, plus how long it
+// waited behind a jingle fed just before it (`queuedSec`; with several in a run
+// the last marker carries the whole wait), plus the outgoing track's tail (its
+// own `crossSec`, else the station crossfade), plus the jingle's length.
+//
+// Null, and so no shift, when the answer is unknown or implausible: an
+// over-music ID (no item on the music timeline), an unmeasured jingle (the
+// mixer's 0), a marker stamped more than HEARD_MARKER_SKEW_MS from the track's
+// own stamp (a marker from another seam: the file is never deleted, and a
+// controller restart re-stamps the track on air), or a delay outside
+// (0, HEARD_DELAY_MAX_MS].
+export const HEARD_MARKER_SKEW_MS = 5_000;
+export const HEARD_DELAY_MAX_MS = 180_000;
+
+export interface JingleSeamMarker {
+  /** The marker's feed stamp, epoch ms. */
+  startedAtMs: number;
+  /** The clip's measured length; 0 or absent is the mixer's "unmeasured". */
+  durationSec?: number | null;
+  /** How long it waited behind a jingle fed just before it. */
+  queuedSec?: number | null;
+  placement?: 'between' | 'over';
+}
+
+export function heardDelayMs(
+  stampMs: number,
+  marker: JingleSeamMarker | null | undefined,
+  outgoingCrossSec: number | null | undefined,
+): number | null {
+  if (!marker || marker.placement === 'over') return null;
+  if (!Number.isFinite(stampMs) || !Number.isFinite(marker.startedAtMs) || marker.startedAtMs <= 0) return null;
+  if (Math.abs(marker.startedAtMs - stampMs) > HEARD_MARKER_SKEW_MS) return null;
+  const dur = Number(marker.durationSec);
+  if (!Number.isFinite(dur) || dur <= 0) return null;
+  if (outgoingCrossSec == null) return null;
+  const cross = Number(outgoingCrossSec);
+  if (!Number.isFinite(cross) || cross < 0) return null;
+  const queued = Number(marker.queuedSec);
+  const wait = Number.isFinite(queued) && queued > 0 ? queued : 0;
+  const delay = Math.round(marker.startedAtMs + (wait + cross + dur) * 1000 - stampMs);
+  return delay > 0 && delay <= HEARD_DELAY_MAX_MS ? delay : null;
+}
+
+// Effective start time of an on-air track after excluding idle-pause time
+// (#2403). `startedAt` itself stays the original air timestamp (needed by
+// show-change detection, seam checks, and history), while elapsed clocks and
+// remaining-time forecasts read this shifted anchor so a 13-hour overnight
+// pause does not show up as 796:18 elapsed on a 27-minute track.
+//
+// It also folds in `heardDelayMs` (#2519), the time between the stamp and the
+// track first being heard after a between-tracks jingle. That anchor can sit in
+// the future while the jingle plays, so it comes two ways: capped at now (the
+// default) for anything published, since clients read a future startedAt as
+// clock skew, and `uncapped` for the remaining-time clock, which must count
+// the whole wait or every forecast behind it reads early.
+export function effectiveStartedAtMs(
+  item: Pick<QueueItem, 'startedAt' | 'pausedMs' | 'pausedAt' | 'heardDelayMs'> | null | undefined,
+  nowMs = Date.now(),
+  opts: { uncapped?: boolean } = {},
+): number | null {
+  if (!item?.startedAt) return null;
+  const startedMs = Date.parse(item.startedAt);
+  if (!Number.isFinite(startedMs)) return null;
+  const completedMs = typeof item.pausedMs === 'number' && Number.isFinite(item.pausedMs) && item.pausedMs > 0
+    ? item.pausedMs
+    : 0;
+  let activeMs = 0;
+  if (item.pausedAt) {
+    const pausedAtMs = Date.parse(item.pausedAt);
+    if (Number.isFinite(pausedAtMs) && pausedAtMs < nowMs) {
+      activeMs = nowMs - pausedAtMs;
+    }
+  }
+  const totalPausedMs = completedMs + activeMs;
+  const heardMs = heardDelayOf(item);
+  if (totalPausedMs <= 0 && heardMs <= 0) return startedMs;
+  // Never shift past `nowMs`: clients treat a future startedAt as clock skew.
+  const paused = totalPausedMs > 0 ? Math.min(nowMs, startedMs + totalPausedMs) : startedMs;
+  const anchor = paused + heardMs;
+  return opts.uncapped ? anchor : Math.min(nowMs, anchor);
+}
+
+// The stored heard delay, or 0 when absent or unusable.
+function heardDelayOf(item: Pick<QueueItem, 'heardDelayMs'>): number {
+  const d = item.heardDelayMs;
+  return typeof d === 'number' && Number.isFinite(d) && d > 0 ? d : 0;
+}
+
+// When the on-air track was first heard, as an ISO clock anchor for GET /state
+// and the seam read: the uncapped anchor above, so it can sit a jingle's length
+// in the future. Absent unless a heard delay is stamped: a client then reads
+// `startedAt` as before.
+export function heardAtMs(
+  item: Pick<QueueItem, 'startedAt' | 'pausedMs' | 'pausedAt' | 'heardDelayMs'> | null | undefined,
+  nowMs = Date.now(),
+): number | null {
+  if (!item || heardDelayOf(item) <= 0) return null;
+  return effectiveStartedAtMs(item, nowMs, { uncapped: true });
+}
+
+// ISO projection of effectiveStartedAtMs for GET /state's `current.startedAt`.
+// Unpaused tracks with no heard delay return `item.startedAt` unchanged.
+export function effectiveStartedAtIso(
+  item: Pick<QueueItem, 'startedAt' | 'pausedMs' | 'pausedAt' | 'heardDelayMs'> | null | undefined,
+  nowMs = Date.now(),
+): string | undefined {
+  if (!item?.startedAt) return item?.startedAt;
+  if (!(item.pausedMs && item.pausedMs > 0) && !item.pausedAt && heardDelayOf(item) <= 0) return item.startedAt;
+  const ms = effectiveStartedAtMs(item, nowMs);
+  return ms == null ? item.startedAt : new Date(ms).toISOString();
 }

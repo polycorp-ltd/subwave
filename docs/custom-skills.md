@@ -66,6 +66,7 @@ cooldown: 6h              # hard min gap between autonomous firings — "90m" | 
 cron: 0 * * * *           # OPTIONAL: fire on a fixed schedule instead of/alongside the cooldown gate (see below)
 cronOnly: true            # OPTIONAL: with a cron: set, withhold this skill from random autonomous picks entirely
 cohosts: true             # OPTIONAL: host + every active guest each speak in their own voice (see below)
+voiceEngine: remote       # OPTIONAL: this skill's own TTS voice, with voiceId and voiceProvider (see below)
 window: any               # "any" (default) | "commute" — only offered during commute hours
 context: time, festival   # OPTIONAL: which "right now" fields this segment may mention (see below)
 requiresKey: SOME_API_KEY # OPTIONAL: env var the skill needs; if unset, the skill stays inert
@@ -232,6 +233,61 @@ Find one well-sourced historical case and have the hosts discuss the outcome and
 investigation. Give every host a distinct perspective; do not write name labels.
 ```
 
+### `voiceEngine:` / `voiceId:` / `voiceProvider:` — the skill's own voice
+
+Absent everything, a skill airs in the on-air DJ's voice. Set `voiceEngine`
+(with `voiceId`, and `voiceProvider` for cloud) and it always speaks in its
+own, through the same engine and voice picker personas use (`/admin/skills →
+Edit → Voice`, with a sample button to audition before saving). Only the voice
+changes: the segment is still the speaker's, at the speaker's own loudness and
+pace.
+
+```yaml
+---
+name: early-bulletin
+label: Early bulletin
+cooldown: 3h
+voiceEngine: remote
+voiceId: newsreader
+---
+```
+
+`voiceId` follows the same rules as a persona's voice, per engine:
+
+| `voiceEngine` | `voiceId` | Empty means |
+| --- | --- | --- |
+| `piper` | an `.onnx` filename in the voice folder | the built-in voice |
+| `kokoro` | a Kokoro id such as `bf_isabella` | not allowed |
+| `chatterbox` | a `.wav` clone reference in the voice folder | the built-in voice |
+| `pocket-tts` | a built-in id such as `alba`, or a `.wav` clone reference | `alba` |
+| `gemini` | a Google voice name | the station's Gemini voice |
+| `remote` | whatever id your remote server understands | its default |
+| `cloud` | the provider's voice id | not allowed, except on `openai-compatible`, where the server picks |
+
+`voiceProvider` is read only for `cloud`: `openai` (the default), `elevenlabs`,
+`fish-audio` or `openai-compatible`.
+
+The admin form refuses a voice that breaks these rules. A hand-edited
+`SKILL.md` is read leniently instead, so the skill still loads:
+
+- An unknown `voiceEngine` reads as no override, and the skill speaks in the
+  DJ's voice.
+- A blank `voiceId` for ElevenLabs or Fish Audio also reads as no override,
+  because neither has a default voice to fall back on. A blank OpenAI voice is
+  `alloy`.
+- Any other voice the engine can't use is reset the way a persona's would be:
+  a bad Kokoro id becomes `bf_isabella`, a bad PocketTTS voice becomes `alba`,
+  and a bad Piper or Chatterbox file, a path among them, becomes the built-in
+  voice.
+
+If the chosen engine is unavailable when the skill airs, the line is read by
+the station's fallback or default voice instead.
+
+A co-hosted skill ignores its voice: every contribution speaks in its roster
+persona's own voice. A voice does not travel through the community catalog,
+because clone references and server-specific ids are station-local, but a zip
+export carries it, arriving disabled for review like everything else.
+
 ### `context:` — what the segment is allowed to mention
 
 `context:` is a comma-separated allow-list of the "right now" fields the DJ may
@@ -239,10 +295,10 @@ weave into this segment. Valid fields:
 
 | field | what it surfaces |
 | --- | --- |
-| `date` | day of week, date, season |
+| `date` | day of week and season; the day and month too only for a skill whose subject is the date (below) |
 | `clock` | local clock time, plus weekend / late-night / commute tags |
 | `time` | the daypart and its vibe (e.g. "morning, productive") |
-| `weather` | current condition, temperature, and the on-air location unless the DJ prompt template drops `{location}` |
+| `weather` | current conditions in the forecast's own words ("mainly clear", "light rain showers"), temperature, and the on-air location unless the DJ prompt template drops `{location}` |
 | `festival` | the named festival, if today is one |
 | `show` | the scheduled show on air, if any |
 | `listeners` | how many people are tuned in |
@@ -252,6 +308,19 @@ weave into this segment. Valid fields:
 break made the DJ comically weather-heavy ([#471](https://github.com/perminder-klair/subwave/issues/471)).
 Weather now reaches air through the dedicated **weather** skill, which is
 cooldown- and change-gated, rather than as filler everywhere.
+
+**The full date is kept for the hourly time check.** Every other spoken line,
+segments included, is handed the weekday but not the day of the month or the
+month, so the DJ stops reading the date out in every break. The built-in
+`curiosity` ("on this day") and `album-anniversary` skills are about the date
+and still get it. A skill of your own that needs it (a holidays or
+anniversaries segment) asks with a frontmatter line:
+
+```yaml
+fullDate: true
+```
+
+`fullDate: false` takes it away from a built-in.
 
 Tick `weather` back on for a skill where it's genuinely topical — e.g. a
 commute-conditions segment:
@@ -275,9 +344,19 @@ tick-box per field. An empty selection resets the skill to the default profile.
 `cron:` is an OPTIONAL standard 5-field cron expression (`"0 * * * *"` = top of
 every hour, `"*/30 * * * *"` = every 30 minutes); a leading seconds field is
 accepted too (`"0 0 8 * * *"`). When set, the scheduler registers a dedicated
-timer for that skill and fires it the moment the expression matches — bypassing
+timer for that skill and fires it when the expression matches, bypassing
 the cooldown and the DJ's frequency floor. Leave it blank (the default) and the
 skill only airs through the normal cooldown / frequency-gated segment tick.
+
+**With Talk only between tracks on** (`djTalkOnlyBetweenTracks`, the Station
+voice card in the admin TTS section), a cron fire waits for the next track
+boundary like every scheduled segment, solo and co-hosted alike. The station has
+one boundary slot, so a fire that finds it already taken (another segment
+rendered and waiting for it, or another skill's cron still writing for it)
+stands down before it writes anything, and the booth log says so. It is **not
+retried**: the skill next speaks at its next cron tick, so a sparse expression
+such as `10 */2 * * *` that loses its boundary stays quiet for two hours. With
+the switch off a cron speaks the moment it matches, as it always has.
 
 The expression runs in the station's own timezone (Settings → Station), so a
 `cron: 0 8 * * *` fires at 8am local time wherever the station is configured to
@@ -304,21 +383,31 @@ silent" option.
 The one exception is the case where there is nothing to write from. If your
 skill has a data tool — its own `tool.mjs`, or the one a
 [`feed:`](#feeds-without-code) line generates — and it returns
-`{ available: false }` or fails, the
-forced run **stands down** rather than ordering a line anyway: nothing airs, and
-the reason is logged (and returned to **Run now** as `aired: false`). Without
-that, a skill handed no facts and told it must speak can only invent them — which
-is exactly what the web-search skill did when a search came back empty
-([#1412](https://github.com/perminder-klair/subwave/issues/1412)). Opt out with
+`{ available: false }` or fails, or the DJ never calls it, the run **stands
+down** rather than airing a line anyway: nothing airs, and the reason is logged
+(and returned to **Run now** as `aired: false`). Without that, a skill handed no
+facts can only invent them — which is exactly what the web-search skill did when
+a search came back empty
+([#1412](https://github.com/perminder-klair/subwave/issues/1412)).
+
+**The same rule covers every run**: Run now, a cron, a programme feature, a
+co-hosted discussion and the autonomous tick. On the autonomous tick the
+station drops a line the DJ wrote without usable data
+([#2757](https://github.com/perminder-klair/subwave/issues/2757)). The built-in
+weather skill alone may skip its tool, because the current reading is already in
+its prompt.
+
+Opt out with
 `export const requiresData = false` when your skill writes its own material and
 `{ available: false }` merely means "no external item this time" — that is what
 the built-in `curiosity` does.
 
 On the autonomous pool-mode tick, grounded `{ available: false }` results are
-skipped before the LLM call and logged with the selected skill. The scheduler
-then backs that skill off in memory for the shorter of its configured cooldown
-or 15 minutes, so an empty source does not consume retrieval work again on the
-next five-minute tick. Successful-air cooldowns remain separate.
+skipped before the LLM call and logged with the selected skill. In agent mode
+the DJ calls the tool itself, so the check runs on the finished line. Either
+way the scheduler then backs that skill off in memory for the shorter of its
+configured cooldown or 15 minutes, so an empty source does not consume retrieval
+work again on the next five-minute tick. Successful-air cooldowns remain separate.
 
 So a cron suits a skill that is worth hearing at a fixed moment every time — a
 morning bulletin, a sign-off, a running joke tied to a particular hour. It still
@@ -408,10 +497,11 @@ export const description = 'Fetch X for the … segment.';
 export const ready = (services) => services.searchReady();
 
 // OPTIONAL: opt out of the grounding rule. By default a skill with a tool
-// STANDS DOWN on a forced run (Run now, cron, programme feature) when this tool
-// returns `{ available: false }` or throws — no data, no segment, rather than
-// an invented one. Set this to false when your skill writes its own material
-// and `{ available: false }` just means "nothing external this time".
+// STANDS DOWN on every run, the autonomous tick included, when this tool
+// returns `{ available: false }` or throws, or the DJ never calls it — no data,
+// no segment, rather than an invented one. Set this to false when your skill
+// writes its own material and `{ available: false }` just means "nothing
+// external this time".
 // An operator can settle it per install with a `requiresData:` frontmatter line,
 // which wins over this.
 export const requiresData = false;
@@ -468,7 +558,7 @@ identical footing. It's read-mostly (no settings writes, no secrets):
 
 | call | what it does |
 |---|---|
-| `services.searchWeb(query, opts?)` | web search via the configured provider (DuckDuckGo / Tavily / Brave / SearXNG / Keenable / Firecrawl) |
+| `services.searchWeb(query, opts?)` | web search via the configured provider (DuckDuckGo / Tavily / Brave / SearXNG / Keenable / Parallel / Firecrawl / Outcrawl / SpecStream). `opts.recency` (`'day'`, `'week'` or `'month'`) narrows to recent pages where the provider can. `opts.objective` is a sentence or two on what the search is for, which only Keenable reads (to rank results) and Keenable logs: write it from facts your tool already holds, never from a listener's words |
 | `services.searchReady()` | `true` when a search provider is usable |
 | `services.nowPlaying()` | the track on air — `{ artist, title, album, year, id }` or `null` |
 | `services.recentPlays(hours)` | play-log dedup sets `{ ids, keys }` over the last *hours* |
@@ -477,6 +567,8 @@ identical footing. It's read-mostly (no settings writes, no secrets):
 | `services.fetchHeadlines({ feedUrl?, maxItems?, maxAgeDays?, deadlineMs?, requireFeed? })` | fetch + parse an RSS/Atom/RDF feed (what `feed:` uses) into `{ title, description, published? }` items. `published` is an ISO time, or a bare `YYYY-MM-DD` when the feed gives a day and no clock. `deadlineMs` replaces the 15 s default with a limit that covers the body too, and `requireFeed` throws on a 200 that isn't a feed instead of returning no items |
 | `services.recall.seen(key)` / `.remember(key)` | durable, cross-restart dedup ledger |
 | `services.log(msg)` | append a line to the station event log |
+| `services.weatherOutlook()` | the next six hours of the station's forecast — `{ nextHours, notes, kinds }`: one row per hour (`inHours`, where 0 is within the hour, `conditions`, `temp`, `rainChancePct`), plain-English notes such as "rain likely in about 3 hours (70% chance)" or "light drizzle possible in about 5 hours", and `kinds`, what each note is about without its timing (`rain-likely`, `clearing`, `cooler`, …), for telling a new note from a standing one. Empty, with `kinds: null`, when no forecast is known or the last one is over an hour and a half old (an Open-Meteo outage). No extra fetch: it reads the forecast `ctx.weather` came from, aged to the moment you call it |
+| `services.weatherNews({ condition, kinds }, state)` | whether that reading is news against the skill's `state`: `{ skyChanged, outlookChanged, withdrawn }`. The sky is the condition. The outlook is news only when it says something the last weather segment didn't: a note whose timing moved is not news, nor a temperature note, nor rain going from possible to likely, nor a note that has gone, except rain (or snow, or thunderstorms) the last segment promised that is no longer coming, for which `withdrawn` holds a note to add to your outlook ("rain no longer expected in the next 6 hours"). It is the same check the station's segment gates make, so a weather tool that reports through it can't call news what the station would not air |
 
 Every skill's `tool.mjs` is **timeout-guarded (8 s)** and any throw degrades
 cleanly to "no data" — a slow or broken skill can never hang the between-track
@@ -484,6 +576,19 @@ tick. This applies to the seeded built-ins too (their network calls — search,
 RSS, on-this-day — must finish within 8 s or that tick simply yields no segment).
 With no `tool.mjs`, the skill is pure generation: the DJ writes from the brief
 alone.
+
+**Where the line lands.** A segment is written some seconds before it airs, so
+the DJ is told where its line will land on the track on air: while it is still
+playing, as it ends, or after it (with **Talk only between tracks** on, a line
+waits for the change into the next song). A line about the track is then worded
+as a back-announce when it lands at the end, rather than as an intro. The
+built-in `now-playing-dig` goes one step further. It isn't offered in a track's
+last minute or so (the LLM timeout plus 20 seconds, never more than 65 seconds),
+because its line would land over the next song. If your model often takes longer
+than 45 seconds, a line can still land later than planned. A dig waiting for a
+change airs only at the change out of the track it's about: if a link, or
+waiting for the singer to come in, pushed it to a later change, it's dropped.
+**Run now** still airs it, worded for where it lands.
 
 > **Security.** A `tool.mjs` runs operator-supplied code inside the controller
 > container, and `services` lets it spend your search-provider quota and read
@@ -517,6 +622,11 @@ How a built-in still differs from a skill you add:
   way back from a broken edit — and the way to pull in a newer image's `tool.mjs`
   (the seeder never overwrites a file that already exists, so a shipped fix only
   reaches an existing install when you reset).
+- **`now-playing-dig` gets one extra lookup on DuckDuckGo.** DuckDuckGo's free
+  answers know names, not keywords, so when the dig's `services.searchWeb` finds
+  nothing there, the controller looks the song on air up by name and returns its
+  entry if there is one. This applies to your edited copy too. No other skill or
+  provider gets it.
 
 > The seeder never clobbers a file that already exists, so your edits survive a
 > restart and an upgrade. Only **Reset to default** (or deleting the file on disk)
@@ -636,7 +746,7 @@ The review is also an API, for scripting it:
 | Route | |
 | --- | --- |
 | `GET /api/dj/skills/:slug/tool/pending` | `{ source, sha256, bytes }` of the held code |
-| `POST /api/dj/skills/:slug/tool/trust` | body `{ "sha256": "…" }` — renames it to `tool.mjs` and reloads; `409` if the file changed since you read it |
+| `POST /api/dj/skills/:slug/tool/trust` | body `{ "sha256": "…" }` — renames it to `tool.mjs` and reloads; `409` if the file changed since you read it. Admin password only: an operator token gets `403` `password-only` |
 | `DELETE /api/dj/skills/:slug/tool/pending` | discards it without loading it |
 
 ### Restoring a backup

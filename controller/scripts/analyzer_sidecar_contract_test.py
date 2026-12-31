@@ -336,15 +336,14 @@ async def test_path_contract():
     assert result["ok"] is True, result
     assert worker_calls == [{"id": "1", "path": audio.name}], worker_calls
 
-    # The stems marker flag reaches the worker with the stems dir it guards.
+    # The analysis pass no longer saves stems (#2661). An older controller that
+    # still asks for them is served without them, never refused.
     worker_calls.clear()
     with tempfile.NamedTemporaryFile() as audio:
         await server.analyze(server.AnalyzeRequest(
-            path=audio.name, stems_dir="/stems/t1", stems_require_marker=True,
+            path=audio.name, stems_dir="/stems/t1", stems_require_marker=True, stems_windows=["tail"], source_size=5,
         ))
-    assert worker_calls == [{
-        "id": "1", "path": audio.name, "stems_dir": "/stems/t1", "stems_require_marker": True,
-    }], worker_calls
+    assert worker_calls == [{"id": "1", "path": audio.name}], worker_calls
 
 
 async def test_facet_contract():
@@ -369,15 +368,115 @@ async def test_facet_contract():
     assert worker_calls == [{"id": "1", "path": audio.name, "complete": False, "facets": ["tail"]}], worker_calls
     assert result == {"ok": True, "facets": facet_answer["facets"], "source": facet_answer["source"]}, result
 
+    # Rendering already extracted windows has no original track to analyze.
+    worker_calls.clear()
+    render = {"outgoing": {"directory": "/stems/tail"}, "incoming": {"directory": "/stems/head"}}
+    await server.analyze(server.AnalyzeRequest(facets=["stem_beats_audition"], stem_beats_audition=render))
+    assert worker_calls == [{
+        "id": "1", "facets": ["stem_beats_audition"], "stem_beats_audition": render,
+    }], worker_calls
+    for facets in (["stem_beats_audition"], ["stem_beats_window"], ["head"]):
+        try:
+            await server.analyze(server.AnalyzeRequest(facets=facets))
+        except HTTPException as error:
+            assert error.status_code == 400
+        else:
+            raise AssertionError(f"source-less {facets} request was accepted")
+
+    # The whole-file facets stream the music server's URL: a path request
+    # carries it as stream_url, and a URL-only request needs no path check.
+    worker_calls.clear()
+    with tempfile.NamedTemporaryFile() as audio:
+        await server.analyze(server.AnalyzeRequest(
+            path=audio.name, complete=False, facets=["head", "edges"], stream_url="http://navi/stream",
+        ))
+    assert worker_calls == [{
+        "id": "1", "path": audio.name, "complete": False, "facets": ["head", "edges"],
+        "stream_url": "http://navi/stream",
+    }], worker_calls
+    # Whole-file facets alone take their own lane: a one-shot worker process
+    # under its own semaphore, never a pool worker holding CLAP/Demucs.
+    worker_calls.clear()
+    once_calls = []
+
+    async def once(payload):
+        once_calls.append(payload)
+        return {"ok": True, "facets": {"edges": {"status": "ok", "data": {}}}, "source": {"kind": "whole-file"}}
+
+    saved_once = server.run_whole_file_once
+    server.run_whole_file_once = once
+    try:
+        result = await server.analyze(server.AnalyzeRequest(url="http://navi/stream", facets=["loudness", "edges"]))
+    finally:
+        server.run_whole_file_once = saved_once
+    assert worker_calls == [], worker_calls
+    assert once_calls == [{"id": "1", "url": "http://navi/stream", "facets": ["loudness", "edges"]}], once_calls
+    assert result == {"ok": True, "facets": {"edges": {"status": "ok", "data": {}}}, "source": {"kind": "whole-file"}}, result
+    assert server.WHOLE_FILE_CONCURRENCY >= 1
+    # The URL is a facet-request field only: a flat request never forwards it.
+    worker_calls.clear()
+    with tempfile.NamedTemporaryFile() as audio:
+        await server.analyze(server.AnalyzeRequest(path=audio.name, stream_url="http://navi/stream"))
+    assert "stream_url" not in worker_calls[0], worker_calls
+    assert not server.StdioWorker._wants_models({"facets": ["loudness", "edges"]})
+    # A tail placed from the stored edges: the placement travels with the
+    # facet request (and the stream URL the worker reads the window from).
+    worker_calls.clear()
+    with tempfile.NamedTemporaryFile() as audio:
+        await server.analyze(server.AnalyzeRequest(
+            path=audio.name, complete=False, facets=["tail"], stream_url="http://navi/stream",
+            tail_window={"end_ms": 180000, "duration_ms": 200000},
+        ))
+    assert worker_calls == [{
+        "id": "1", "path": audio.name, "complete": False, "facets": ["tail"],
+        "stream_url": "http://navi/stream", "tail_window": {"end_ms": 180000, "duration_ms": 200000},
+    }], worker_calls
+    # A flat request (the regular analysis pass) carries the placement too,
+    # and its answer passes the placed marker back.
+    worker_calls.clear()
+
+    async def flat_request(payload):
+        worker_calls.append(payload)
+        return {"ok": True, "bpm": 120.0, "key": "Am", "intro_ms": 0, "confidence": 1.0, "tail_window": "edges",
+                "tail_start_ms": 180000, "tail_curve_unavailable": "meter-failed"}
+
+    server.analyzer_pool.request = flat_request
+    with tempfile.NamedTemporaryFile() as audio:
+        flat = await server.analyze(server.AnalyzeRequest(
+            path=audio.name, complete=False, stream_url="http://navi/stream",
+            tail_window={"end_ms": 180000, "duration_ms": 200000},
+        ))
+    server.analyzer_pool.request = worker_request
+    assert worker_calls[0].get("tail_window") == {"end_ms": 180000, "duration_ms": 200000}, worker_calls
+    assert worker_calls[0].get("stream_url") == "http://navi/stream", worker_calls
+    assert flat.get("tail_window") == "edges" and flat.get("tail_start_ms") == 180000, flat
+    # A capable meter that failed says so, or the tail is re-read every pass.
+    assert flat.get("tail_curve_unavailable") == "meter-failed", flat
+
     # Model bookkeeping follows the facets named, not the env defaults.
     assert server.StdioWorker._wants_models({"facets": ["head", "tail"]}) is False
     assert server.StdioWorker._wants_models({"facets": ["clap"]}) is True
     assert server.StdioWorker._used_models({"facets": {"clap": {"status": "ok"}}}) is True
     assert server.StdioWorker._used_models({"facets": {"clap": {"status": "unavailable"}}}) is False
-    # A failed cache publication still used Demucs. Model loading failures
-    # answer unavailable and must not be mistaken for resident models.
-    assert server.StdioWorker._used_models({"facets": {"stems": {"status": "failed", "reason": "cache write failed"}}}) is True
-    assert server.StdioWorker._used_models({"facets": {"stems": {"status": "unavailable"}}}) is False
+    # A failed separation still used Demucs. Model loading failures answer
+    # unavailable and must not be mistaken for resident models.
+    assert server.StdioWorker._used_models({"facets": {"vocal": {"status": "failed", "reason": "x"}}}) is True
+    assert server.StdioWorker._used_models({"facets": {"vocal": {"status": "unavailable"}}}) is False
+
+
+async def test_pool_size_contract():
+    """/health reports the pool size the controller's blend render takes the
+    smaller of (#2253)."""
+    saved_pool = server.analyzer_pool
+    # Members still booting: /health answers without reading their clocks,
+    # and the pool size is the setting, not how many are up right now.
+    server.analyzer_pool = server.AnalyzerWorkerPool([FakeWorker("a", ready=False), FakeWorker("b", ready=False)])
+    try:
+        body = await server.health()
+    finally:
+        server.analyzer_pool = saved_pool
+    assert body["analyze_concurrency"] == server.ANALYZE_CONCURRENCY, body
+    assert isinstance(body["analyze_concurrency"], int) and body["analyze_concurrency"] >= 1, body
 
 
 def test_concurrency_env_validation():
@@ -396,8 +495,35 @@ def test_concurrency_env_validation():
             os.environ["SUBWAVE_TEST_CONCURRENCY"] = old
 
 
+def test_whole_file_timeout_env_matches_the_worker():
+    # ANALYZE_WHOLE_FILE_TIMEOUT_S is read by the sidecar (which hands its
+    # reading to each one-shot worker) and by the worker itself on the local
+    # backend: one bound, one fall-back, never a clamp, on both sides.
+    sys.path.insert(0, str(Path(__file__).parent))
+    import analyze_worker as worker
+
+    name = "SUBWAVE_TEST_WHOLE_FILE_TIMEOUT"
+    old = os.environ.get(name)
+    try:
+        for raw, expected in ((None, 900.0), ("", 900.0), ("1800", 1800.0), ("45.5", 45.5), ("0", 900.0),
+                              ("-5", 900.0), ("29", 900.0), ("7201", 900.0), ("nan", 900.0), ("inf", 900.0),
+                              ("soon", 900.0)):
+            if raw is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = raw
+            assert server._bounded_float_env(name, 900.0, 30.0, 7200.0) == expected, (raw, "sidecar")
+            assert worker._env_float(name, 900.0, minimum=30.0, maximum=7200.0) == expected, (raw, "worker")
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
 async def main():
     test_concurrency_env_validation()
+    test_whole_file_timeout_env_matches_the_worker()
     await test_pool_concurrency()
     await test_waiter_uses_worker_that_becomes_ready()
     await test_unavailable_selection_retries_another_ready_worker()
@@ -409,6 +535,7 @@ async def main():
     await test_latched_capability_error_does_not_fan_out()
     await test_path_contract()
     await test_facet_contract()
+    await test_pool_size_contract()
 
 
 asyncio.run(main())

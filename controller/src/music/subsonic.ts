@@ -13,7 +13,9 @@ import { trackEraYear } from './show-filter.js';
 import { albumEraSuspect } from './era-suspect.js';
 import { CUE_EARLY_MAX_SEC, CUE_LATE_MAX_SEC } from './cue-landing.js';
 import { libraryMountProven } from './library-mount.js';
+import { STALE_SOCKET_RETRY_MS } from '../util/fetch-timeout.js';
 import { fileTitle, MAX_REPORTED_TITLE_BYTES, normalizeTitle, titleVerdict } from './tag-title.js';
+import { firstAlbumArtistId } from './artist-credit.js';
 
 function buildAuth() {
   const salt = crypto.randomBytes(8).toString('hex');
@@ -90,8 +92,12 @@ function extractCount(sub, songs) {
 // the same mechanism at the one chokepoint every call goes through, so a walk of
 // thousands of albums no longer dies on the first idle socket. A FAST failure is
 // characteristic of the stale-socket case, but cannot prove a request did not
-// reach Navidrome. Only explicitly safe operations may spend the retry.
-const STALE_SOCKET_RETRY_MS = 2_000;
+// reach Navidrome. Only explicitly safe operations may spend the retry. The
+// window (STALE_SOCKET_RETRY_MS) is all it shares with fetchWithTimeout's
+// retryStaleSocket; the rule differs. This one retries any fast transport
+// failure (ECONNREFUSED included) once, after STALE_SOCKET_BACKOFF_MS; that one
+// resends only UND_ERR_SOCKET/ECONNRESET/EPIPE, straight away, in up to
+// STALE_SOCKET_ATTEMPTS attempts.
 const STALE_SOCKET_BACKOFF_MS = 250;
 
 type CallOptions = {
@@ -250,15 +256,7 @@ async function pingWithOnce({
   client?: string;
 }): Promise<{ ok: boolean; serverVersion?: string; serverType?: string; serverSoftwareVersion?: string; error?: string }> {
   try {
-    const salt = crypto.randomBytes(8).toString('hex');
-    const token = crypto.createHash('md5').update(pass + salt).digest('hex');
-    const probeUrl = new URL(`${url.replace(/\/$/, '')}/rest/ping`);
-    probeUrl.searchParams.set('u', user);
-    probeUrl.searchParams.set('t', token);
-    probeUrl.searchParams.set('s', salt);
-    probeUrl.searchParams.set('v', '1.16.1');
-    probeUrl.searchParams.set('c', client);
-    probeUrl.searchParams.set('f', 'json');
+    const probeUrl = probeRestUrl({ url, user, pass, client }, 'ping');
 
     subLog.recordHttpAttempt('ping', 'connection-test');
     const res = await fetch(probeUrl.toString(), { signal: AbortSignal.timeout(5000) });
@@ -283,6 +281,67 @@ async function pingWithOnce({
     }
     return { ok: false, error: describeTransportError('ping', err, url).message };
   }
+}
+
+// A one-off REST address for credentials that are not the station's own (the
+// connection tests): salted token auth, as `call()` builds for the live ones.
+function probeRestUrl(target: { url: string; user: string; pass: string; client: string }, endpoint: string): URL {
+  const salt = crypto.randomBytes(8).toString('hex');
+  const token = crypto.createHash('md5').update(target.pass + salt).digest('hex');
+  const u = new URL(`${target.url.replace(/\/$/, '')}/rest/${endpoint}`);
+  u.searchParams.set('u', target.user);
+  u.searchParams.set('t', token);
+  u.searchParams.set('s', salt);
+  u.searchParams.set('v', '1.16.1');
+  u.searchParams.set('c', target.client);
+  u.searchParams.set('f', 'json');
+  return u;
+}
+
+/** How many tracks the server at `target` holds, from its scan status. Null
+ * when the server doesn't say (not every Subsonic server counts) or doesn't
+ * answer in 4 s: the count is a courtesy, never a reason for a test to fail. */
+async function trackCountWith(target: { url: string; user: string; pass: string; client?: string }): Promise<number | null> {
+  try {
+    const res = await fetch(probeRestUrl({ ...target, client: target.client ?? 'sub-wave-admin' }, 'getScanStatus').toString(), {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const body: any = await res.json();
+    const sub = body?.['subsonic-response'];
+    const count = sub?.status === 'ok' ? Number(sub.scanStatus?.count) : NaN;
+    return Number.isInteger(count) && count >= 0 ? count : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether this login can reach any song, by asking for one. Null when the
+ * server doesn't say, or doesn't answer in 4 s. */
+async function hasSongsWith(target: { url: string; user: string; pass: string; client?: string }): Promise<boolean | null> {
+  try {
+    const u = probeRestUrl({ ...target, client: target.client ?? 'sub-wave-admin' }, 'getRandomSongs');
+    u.searchParams.set('size', '1');
+    subLog.recordHttpAttempt('getRandomSongs', 'connection-test');
+    const res = await fetch(u.toString(), { signal: AbortSignal.timeout(4000) });
+    if (!res.ok) return null;
+    const body: any = await res.json();
+    const sub = body?.['subsonic-response'];
+    if (sub?.status !== 'ok' || !sub.randomSongs) return null;
+    return [sub.randomSongs.song ?? []].flat().length > 0;
+  } catch {
+    return null;
+  }
+}
+
+/** What is behind a connection that passed its test: the track count, when
+ * the server says, or `empty` when this login gets no song at all. The count
+ * alone never says empty: it covers the whole server, not the libraries this
+ * user may open, and a server that counts only while scanning says 0. */
+export async function libraryWith(target: { url: string; user: string; pass: string; client?: string }): Promise<{ tracks?: number; empty?: true }> {
+  const [tracks, songs] = await Promise.all([trackCountWith(target), hasSongsWith(target)]);
+  if (songs === false) return { empty: true };
+  return tracks ? { tracks } : {};
 }
 
 // Station-archive guard: the station's own hourly mixdowns
@@ -310,8 +369,8 @@ const rejectArchive = (arr: any[]) =>
 // `includeBlocked` is for the admin search surface only (/dj/search), so the
 // operator can review a blocked track; queue.push still refuses it. Every
 // airing path takes the default and never sees blocked songs.
-export async function search(query, { songCount = 20, songOffset = 0, includeBlocked = false } = {}) {
-  return (await searchPage(query, { songCount, songOffset, includeBlocked })).songs;
+export async function search(query, { songCount = 20, songOffset = 0, includeBlocked = false, signal }: { songCount?: number; songOffset?: number; includeBlocked?: boolean; signal?: AbortSignal } = {}) {
+  return (await searchPage(query, { songCount, songOffset, includeBlocked, signal })).songs;
 }
 
 // search() plus `rawCount`: how many songs the server returned for the page
@@ -337,26 +396,26 @@ export async function getRandomSongs({ size = 20, genre, fromYear, toYear }: { s
   return rejectArchive(r.randomSongs?.song || []);
 }
 
-export async function getSongsByGenre(genre, { count = 20, offset = 0 } = {}) {
-  const r = await call('getSongsByGenre', { genre, count, offset }, RETRY_FAST_TRANSPORT);
+export async function getSongsByGenre(genre, { count = 20, offset = 0, signal }: { count?: number; offset?: number; signal?: AbortSignal } = {}) {
+  const r = await call('getSongsByGenre', { genre, count, offset }, { ...RETRY_FAST_TRANSPORT, signal });
   return rejectArchive(r.songsByGenre?.song || []);
 }
 
 // A random page of a genre — offset-less getSongsByGenre returns the same head
 // every call. Offset is sized from the genre's songCount; an empty deep page
 // falls back to page 0, so this can only widen the reach, never starve it.
-export async function getSongsByGenreSampled(genre, { count = 20 } = {}) {
+export async function getSongsByGenreSampled(genre, { count = 20, signal }: { count?: number; signal?: AbortSignal } = {}) {
   let offset = 0;
   try {
-    const genres = await getGenres();
+    const genres = await getGenres({ signal });
     const norm = (s) => String(s ?? '').toLowerCase();
     const total = Number(genres.find((g) => norm(g.value) === norm(genre))?.songCount) || 0;
     const maxOffset = Math.max(0, total - count);
     if (maxOffset > 0) offset = Math.floor(Math.random() * (maxOffset + 1));
   } catch {}
-  const page = await getSongsByGenre(genre, { count, offset });
+  const page = await getSongsByGenre(genre, { count, offset, signal });
   if (page.length || offset === 0) return page;
-  return getSongsByGenre(genre, { count });
+  return getSongsByGenre(genre, { count, signal });
 }
 
 // Every genre tag on a song, deduped. OpenSubsonic `genres: [{name}]` is
@@ -381,9 +440,9 @@ const GENRES_TTL_MS = 5 * 60 * 1000;
 // All genre tags in the library, each { value, songCount, albumCount }. Cached
 // 5 min (resolveGenreName is called once per value, per pool builder); the set
 // only moves on a Navidrome rescan. Failures are NOT cached — they propagate.
-export async function getGenres() {
+export async function getGenres({ signal }: { signal?: AbortSignal } = {}) {
   if (genresCache && Date.now() - genresCache.at < GENRES_TTL_MS) return genresCache.genres;
-  const r = await call('getGenres', {}, RETRY_FAST_TRANSPORT);
+  const r = await call('getGenres', {}, { ...RETRY_FAST_TRANSPORT, signal });
   const genres = r.genres?.genre || [];
   genresCache = { genres, at: Date.now() };
   return genres;
@@ -391,12 +450,12 @@ export async function getGenres() {
 
 // Fuzzy-match free text ("hip hop") against a real genre tag ("Hip-Hop"):
 // exact normalised match wins, then substring either way. null when no hit.
-export async function resolveGenreName(name) {
+export async function resolveGenreName(name, { signal }: { signal?: AbortSignal } = {}) {
   if (!name) return null;
   const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
   const target = norm(name);
   if (!target) return null;
-  const genres = await getGenres();
+  const genres = await getGenres({ signal });
   let hit = genres.find(g => norm(g.value) === target);
   if (!hit) {
     hit = genres.find(g => {
@@ -525,6 +584,13 @@ export async function supportsSonicSimilarity(): Promise<boolean> {
   return ok;
 }
 
+// Both caches above describe ONE server. A music-source switch (#692) points
+// this client at a different library, so they are dropped with it.
+export function clearServerCaches(): void {
+  genresCache = null;
+  sonicExtCache = null;
+}
+
 export async function getSonicSimilarTracks(id, { count = 20 } = {}) {
   const r = await call('getSonicSimilarTracks', { id, count }, RETRY_FAST_TRANSPORT);
   return rejectArchive(sonicSimilarSongs(r));
@@ -586,9 +652,50 @@ export async function getScanStatus(): Promise<boolean | null> {
   }
 }
 
-export async function getRecentlyAddedAlbums({ size = 20, signal }: { size?: number; signal?: AbortSignal } = {}) {
-  const r = await call('getAlbumList2', { type: 'newest', size }, { ...RETRY_FAST_TRANSPORT, signal });
+// The same call, read for its song count as well (Navidrome answers `count`,
+// the tracks in its library). One cheap request where counting otherwise means
+// walking every album. Each field is null when unknown.
+export async function getScanSummary(): Promise<{ scanning: boolean | null; count: number | null }> {
+  try {
+    const r = await call('getScanStatus', {}, RETRY_FAST_TRANSPORT);
+    const s = r.scanStatus;
+    const count = Number(s?.count);
+    return {
+      scanning: typeof s?.scanning === 'boolean' ? s.scanning : null,
+      count: s?.count != null && Number.isSafeInteger(count) && count >= 0 ? count : null,
+    };
+  } catch {
+    return { scanning: null, count: null };
+  }
+}
+
+export async function getRecentlyAddedAlbums({ size = 20, offset = 0, signal }: { size?: number; offset?: number; signal?: AbortSignal } = {}) {
+  const r = await call('getAlbumList2', { type: 'newest', size, ...(offset > 0 ? { offset } : {}) }, { ...RETRY_FAST_TRANSPORT, signal });
   return r.albumList2?.album || [];
+}
+
+/** getScanStatus with Navidrome's `lastScan`, the time its last scan ended. */
+export interface ScanState {
+  scanning: boolean;
+  /** null when the server does not report one (Gonic, plain Subsonic). */
+  lastScan: string | null;
+}
+
+// The same call as getScanStatus, keeping `lastScan` too: two reads with the
+// same `lastScan` prove no scan ended between them, which `scanning` alone
+// cannot (a watcher scan of a small folder is true for under 100 ms). For
+// heart-follow-policy.ts scanSettled. Navidrome (0.49 to 0.64 at least) moves
+// it on every scan, a no-op one included, and answers Go's zero time
+// ("0001-01-01T00:00:00Z") before its first. null = unknown, as getScanStatus.
+export async function getScanState(): Promise<ScanState | null> {
+  try {
+    const r = await call('getScanStatus', {}, RETRY_FAST_TRANSPORT);
+    const s = r.scanStatus;
+    if (typeof s?.scanning !== 'boolean') return null;
+    return { scanning: s.scanning, lastScan: typeof s.lastScan === 'string' && s.lastScan ? s.lastScan : null };
+  } catch {
+    return null;
+  }
 }
 
 // Albums by play count. `offset` rotates the window — the top-N list barely
@@ -648,9 +755,22 @@ export async function getRecentSongsByArtist(
   return songs.slice(0, count);
 }
 
-export async function getAlbum(id, { signal }: { signal?: AbortSignal } = {}) {
+// `includeBlocked` is for the admin album page only (/library/albums/:id),
+// which lists a never-play track badged, as /dj/search does. Every airing path
+// takes the default.
+export async function getAlbum(id, { signal, includeBlocked = false }: { signal?: AbortSignal; includeBlocked?: boolean } = {}) {
   const r = await call('getAlbum', { id }, { ...RETRY_FAST_TRANSPORT, signal });
-  return rejectArchive(r.album?.song || []);
+  const songs: any[] = (r.album?.song || []).filter((s) => !isStationArchive(s));
+  return includeBlocked ? songs : blocklist.rejectBlocked(songs);
+}
+
+// The album exactly as Navidrome answers it, with no archive or blocklist
+// filter, or null when the answer carries none. For heart-follow-policy.ts,
+// which asks whether an id is still listed: a blocked song is still on the
+// server. One attempt with the fast-transport retry, like getSong.
+export async function getAlbumListing(id: string): Promise<unknown> {
+  const r = await call('getAlbum', { id }, RETRY_FAST_TRANSPORT);
+  return r.album ?? null;
 }
 
 // Single song lookup. The Child carries albumId, which is how manual album
@@ -660,8 +780,8 @@ export async function getSong(id) {
   return r.song || null;
 }
 
-export async function getArtist(id) {
-  const r = await call('getArtist', { id }, RETRY_FAST_TRANSPORT);
+export async function getArtist(id, { signal }: { signal?: AbortSignal } = {}) {
+  const r = await call('getArtist', { id }, { ...RETRY_FAST_TRANSPORT, signal });
   return r.artist || null;
 }
 
@@ -693,9 +813,9 @@ export async function getArtistLastfmTags(id, { count = 20 } = {}) {
 
 // Plain-text lyrics, or '' when none are indexed. Both the modern and legacy
 // response shapes normalise to a string.
-export async function getLyrics(songId) {
+export async function getLyrics(songId, { signal }: { signal?: AbortSignal } = {}) {
   try {
-    const r = await call('getLyricsBySongId', { id: songId }, RETRY_FAST_TRANSPORT);
+    const r = await call('getLyricsBySongId', { id: songId }, { ...RETRY_FAST_TRANSPORT, signal });
     // Modern: { lyricsList: { structuredLyrics: [{ line: [{ value }] }] } }
     const structured = r.lyricsList?.structuredLyrics;
     if (Array.isArray(structured) && structured.length) {
@@ -711,7 +831,8 @@ export async function getLyrics(songId) {
     // Legacy: { lyrics: { value } }
     if (typeof r.lyrics?.value === 'string') return r.lyrics.value;
     return '';
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     return '';
   }
 }
@@ -779,7 +900,16 @@ export async function getStructuredLyrics(
 // whether an album is a reissue anthology needs the album record AND its full
 // track list together, which exists only in this loop. era-suspect.ts still
 // owns the judgement; this only feeds it.
-export async function* iterateAllSongs({ requireComplete = false } = {}) {
+// `includeBlocked` is for the music-server COUNT only (library-coverage.ts):
+// what the server holds, never-play list included, so it compares with the
+// library mirror, which keeps blocked rows. The default rejects blocked songs
+// only in a process that has loaded the blocklist (the main one). The tag and
+// analyse walks run in child processes (broadcast/tagger.ts) that never load
+// it, so they DO see blocked songs: that is why blocked rows stay in the
+// mirror and pruneMissingTracks() keeps them (scripts/walk-keeps-blocked-rows
+// .test.ts). Loading the blocklist in a walk child would prune every blocked
+// row on the next run.
+export async function* iterateAllSongs({ requireComplete = false, includeBlocked = false } = {}) {
   let offset = 0;
   const BATCH = 500;
   while (true) {
@@ -794,7 +924,9 @@ export async function* iterateAllSongs({ requireComplete = false } = {}) {
         const isCompilation = typeof r.album?.isCompilation === 'boolean' ? r.album.isCompilation : null;
         const ord = r.album?.originalReleaseDate?.year;
         const originalYear = Number.isFinite(ord) && ord > 0 ? ord : null;
-        const songs = rejectArchive(r.album?.song || []);
+        const songs = includeBlocked
+          ? (r.album?.song || []).filter((s: any) => !isStationArchive(s))
+          : rejectArchive(r.album?.song || []);
         const suspicion = albumEraSuspect({
           isCompilation,
           albumArtist: r.album?.artist ?? album.artist ?? null,
@@ -805,16 +937,32 @@ export async function* iterateAllSongs({ requireComplete = false } = {}) {
           // station-archive entry inflating the album into a false anthology.
           trackArtists: songs.map((s) => s.artist),
         });
+        // What decides whether the album is filed under a label (album-kind
+        // labelOwner, applied by the walk with the library's artist index):
+        // one object, shared by every song of the album.
+        const albumOwner = suspicion.suspect
+          ? {
+              albumArtist: r.album?.artist ?? album.artist ?? null,
+              path: songs.find((s) => s.path)?.path ?? null,
+              trackArtists: songs.map((s) => s.artist),
+            }
+          : null;
         for (const s of songs) {
           yield {
             ...s,
             // A Child's albumId is optional in the spec; the album being
             // iterated is the authoritative fallback.
             albumId: s.albumId ?? r.album?.id ?? album.id ?? null,
+            // The album artist the era judgement keyed on, stored per track
+            // so the era review can key overrides without Navidrome.
+            albumArtist: r.album?.artist ?? album.artist ?? null,
+            // Its id, by the rule a prepared artist episode reads (#2333).
+            albumArtistId: firstAlbumArtistId(s, r.album ?? album),
             albumIsCompilation: isCompilation,
             albumOriginalYear: originalYear,
             albumEraUntrusted: suspicion.suspect,
             albumEraReason: suspicion.reason,
+            albumOwner,
           };
         }
       } catch (err) {
@@ -844,6 +992,21 @@ export async function getPlaylist(id, { signal, includeBlocked = false }: { sign
   return includeBlocked ? songs : blocklist.rejectBlocked(songs);
 }
 
+// A playlist as the builder edits it: its own name, comment and visibility
+// beside every song it holds. Never-play tracks stay in, because the editor
+// saves the list it was shown and a filtered read would delete them from
+// Navidrome on the next save; the caller flags them instead.
+export async function getPlaylistDetail(id: string, { signal }: { signal?: AbortSignal } = {}) {
+  const r = await call('getPlaylist', { id }, { ...RETRY_FAST_TRANSPORT, signal });
+  const p = r.playlist || {};
+  return {
+    name: typeof p.name === 'string' ? p.name : '',
+    comment: typeof p.comment === 'string' ? p.comment : '',
+    public: !!p.public,
+    songs: (p.entry || []).filter((s: any) => !isStationArchive(s)),
+  };
+}
+
 // Playlist mutations: song-id lists ride the query string, so they are chunked
 // to keep URLs under length limits.
 const PLAYLIST_CHUNK = 100;
@@ -863,11 +1026,22 @@ export async function createPlaylist(
   songIds: string[] = [],
   opts: { playlistId?: string } = {},
 ) {
-  const [first = [], ...rest] = chunk(songIds, PLAYLIST_CHUNK);
-  const base = opts.playlistId
-    ? { playlistId: opts.playlistId, name, songId: first }
-    : { name, songId: first };
-  const r = await call('createPlaylist', base);
+  let [first = [], ...rest] = chunk(songIds, PLAYLIST_CHUNK);
+  const target = opts.playlistId ? { playlistId: opts.playlistId, name } : { name };
+  let r: any;
+  for (;;) {
+    try {
+      r = await call('createPlaylist', { ...target, songId: first });
+      break;
+    } catch (err) {
+      // The router judges the chunk it was sent, not the whole list. One with no
+      // track this playlist can hold changed nothing, and would have added
+      // nothing, so the next one starts the playlist. The last one's refusal
+      // stands: then no track fits.
+      if (!rest.length || !foreignLibrary(err)) throw err;
+      [first = [], ...rest] = rest;
+    }
+  }
   // On overwrite Navidrome may not echo the playlist body — fall back to the id.
   const playlist = r.playlist || (opts.playlistId ? { id: opts.playlistId, name } : null);
   if (playlist?.id) {
@@ -877,6 +1051,53 @@ export async function createPlaylist(
     await call('updatePlaylist', { playlistId: playlist.id, public: true });
   }
   return playlist;
+}
+
+// A write answers ok even when some of its songs did not land: a combined
+// library keeps only the ids the playlist's own server can hold
+// (router/src/host/composite.ts), and a server skips an id it does not know.
+// So the ids sent are checked against the playlist as it now stands. Best
+// effort, because the write has already happened: a read that fails or stalls
+// answers null, "not known", and never fails or holds up a save that worked.
+const PLAYLIST_READBACK_MS = 5_000;
+export async function missingFromPlaylist(playlistId: string, songIds: string[]): Promise<Set<string> | null> {
+  try {
+    const r = await call('getPlaylist', { id: playlistId }, { signal: AbortSignal.timeout(PLAYLIST_READBACK_MS) });
+    if (!r.playlist) return null;
+    const held = new Set((r.playlist.entry || []).map((s: any) => s?.id));
+    return new Set(songIds.filter((id) => !held.has(id)));
+  } catch {
+    return null;
+  }
+}
+
+/** The server answered that this id does not exist, as opposed to not answering. */
+export function isNotFound(err: unknown): boolean {
+  return Number((err as { subsonicCode?: unknown } | null)?.subsonicCode) === 70;
+}
+
+/** The library a write was refused for, because none of the ids sent are in it; null for any other failure. */
+function foreignLibrary(err: unknown): string | null {
+  return /none of these tracks are in (.+), so its playlist cannot hold them$/.exec(String((err as Error | null)?.message ?? ''))?.[1] ?? null;
+}
+
+/**
+ * Why the router refused a playlist write outright, in the operator's words, or
+ * null when it failed some other way. It says nothing was saved, so it must only
+ * answer for the write that comes first: a save's follow-up `updatePlaylist` can
+ * be unsupported after its `createPlaylist` landed, and an append's cannot. The
+ * router has no error code for these, so its two sentences are matched
+ * (host/types.ts UnsupportedError, host/composite.ts playlistIds);
+ * scripts/playlists-routes.test.ts and the router's composite test pin them.
+ */
+export function playlistRefusal(err: unknown, write: 'save' | 'append'): string | null {
+  const message = String((err as Error | null)?.message ?? '');
+  const op = /(\w+) is not supported by the .+ music source$/.exec(message)?.[1];
+  if (op && (write === 'append' || op !== 'updatePlaylist')) {
+    return "This music source can't save playlists, so nothing was saved.";
+  }
+  const library = foreignLibrary(err);
+  return library ? `None of these tracks are in ${library}, so its playlist can't hold them. Nothing was saved.` : null;
 }
 
 // Appends songs to an existing playlist. Returns how many ids were sent.
@@ -913,16 +1134,37 @@ export function getCoverArtUrl(id, size = 512) {
   return buildUrl('getCoverArt', { id, size });
 }
 
+export type GridTransition = {
+  source: { sha256: string; bytes: number };
+  seconds: number;
+} & (
+  | { kind: 'cross' }
+  | { kind: 'loop'; barSec: number }
+  | { kind: 'washout'; delaySec: number }
+  | { kind: 'exit'; baselineSec: number }
+  | { kind: 'chop'; periodSec: number; beatBeforeEndSec: number }
+);
+
 // Streamable URL for Liquidsoap. The `subhttp:` scheme routes the fetch
 // through curl instead of Liquidsoap's http.get.stream, which returns spurious
 // 522s against a Cloudflare-fronted Navidrome. format=raw streams the original
 // bytes, avoiding a lossy transcode before Liquidsoap's own re-encode.
-export function getStreamUrl(songId, resolveProbeId: string | null = null) {
+function getStreamUrl(songId, resolveProbeId: string | null = null, gridTransition?: GridTransition) {
   const url = buildUrl('stream', { id: songId, format: 'raw' });
-  // The fragment reaches proto_subhttp but curl never sends it on; it
-  // identifies this exact handoff, so a stale song-id outcome can't be read.
-  const probe = resolveProbeId ? `#subwave_probe=${encodeURIComponent(resolveProbeId)}` : '';
-  return `subhttp:${url}${probe}`;
+  // The fragment stays in the mixer. The probe identifies this handoff, and
+  // grid timing is conditional on the downloaded recording's digest.
+  const fragments: string[] = [];
+  if (resolveProbeId) fragments.push(`subwave_probe=${encodeURIComponent(resolveProbeId)}`);
+  if (resolveProbeId && gridTransition) {
+    const { kind, seconds, source } = gridTransition;
+    const fields = [source.sha256, String(source.bytes), seconds.toFixed(3)];
+    if (kind === 'loop') fields.push(kind, gridTransition.barSec.toFixed(3));
+    if (kind === 'washout') fields.push(kind, gridTransition.delaySec.toFixed(6));
+    if (kind === 'exit') fields.push(kind, String(gridTransition.baselineSec));
+    if (kind === 'chop') fields.push(kind, gridTransition.periodSec.toFixed(6), gridTransition.beatBeforeEndSec.toFixed(3));
+    fragments.push(`subwave_grid=${fields.join(':')}`);
+  }
+  return `subhttp:${url}${fragments.length ? `#${fragments.join('&')}` : ''}`;
 }
 
 // Plain HTTP stream URL (no `subhttp:` prefix), auth baked into the query
@@ -1108,7 +1350,7 @@ export function getPlayableUri(song, resolveProbeId: string | null = null) {
 export function escAnnotate(s) {
   return String(s ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
-export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cueOutSec?: number | null; cueInSec?: number | null; resolveProbeId?: string | null; clipLeadSec?: number | null; clipCueLateSec?: number | null; localPath?: string | null } = {}) {
+export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cueOutSec?: number | null; cueInSec?: number | null; resolveProbeId?: string | null; clipLeadSec?: number | null; clipCueLateSec?: number | null; localPath?: string | null; gridTransition?: GridTransition } = {}) {
   const fields = [
     `title="${escAnnotate(song.title)}"`,
     `artist="${escAnnotate(song.artist)}"`,
@@ -1128,6 +1370,8 @@ export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cu
   // configured crossfade) or a washout's 12s canvas outlives its transition.
   const crossSec = song.crossSec ?? settings.get()?.crossfadeDuration ?? null;
   if (crossSec != null) fields.push(`liq_cross_duration="${escAnnotate(crossSec)}"`);
+  const gridTransition = opts.localPath === null && opts.resolveProbeId ? opts.gridTransition : undefined;
+  if (gridTransition) fields.push(`subwave_grid_probe="${escAnnotate(opts.resolveProbeId)}"`);
   // The outgoing side of a stem-blend clip seam: how far its cue-out sits past
   // the clip's start (broadcast/stem-seam.ts). radio.liq buffers past it and
   // aligns the clip on it; an older mixer ignores the key.
@@ -1185,7 +1429,7 @@ export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cu
   // the choice is made here from the cached proof (the coast).
   const target = opts.localPath === undefined
     ? getPlayableUri(song, opts.resolveProbeId ?? null)
-    : opts.localPath || getStreamUrl(song.id, opts.resolveProbeId ?? null);
+    : opts.localPath || getStreamUrl(song.id, opts.resolveProbeId ?? null, gridTransition);
   return `annotate:${fields.join(',')}:${target}`;
 }
 
@@ -1194,13 +1438,14 @@ export function getAnnotatedUri(song, opts: { maxDurationSec?: number | null; cu
 // and the controller's lastSeenKey dedup swallows the identical second fire at
 // cue-in. `subwave_clip="1"` stops the telnet rid helpers
 // (liquidsoap-control.ts) mistaking the clip for the track itself.
-export function getClipUri(song, clipPath: string, crossSec: number) {
+export function getClipUri(song, clipPath: string, crossSec: number, leadIntoId?: string) {
   const fields = [
     `title="${escAnnotate(song.title)}"`,
     `artist="${escAnnotate(song.artist)}"`,
     `album="${escAnnotate(song.album)}"`,
     `subsonic_id="${escAnnotate(song.id)}"`,
     'subwave_clip="1"',
+    ...(leadIntoId ? [`subwave_stem_lead_into="${escAnnotate(leadIntoId)}"`] : []),
     `liq_cross_duration="${escAnnotate(crossSec)}"`,
     // The cue lead both clip seams were cut with (broadcast/stem-seam.ts):
     // radio.liq aligns the clip on it rather than on what `cross` buffered.

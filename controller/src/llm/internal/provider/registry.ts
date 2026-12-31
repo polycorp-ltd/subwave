@@ -2,6 +2,8 @@
 // Every model call goes through here; call sites never name a provider.
 // `ollama` is the default and needs no key; cloud providers are opt-in.
 
+// Side effect: silences the AI SDK's console copy of call warnings (we log them).
+import '../telemetry/sdk-warnings.js';
 import { createGateway } from 'ai';
 import { createOllama } from 'ai-sdk-ollama';
 import { createAnthropic } from '@ai-sdk/anthropic';
@@ -13,9 +15,10 @@ import { createHash } from 'node:crypto';
 import { config } from '../../../config.js';
 import * as settings from '../../../settings.js';
 import { recordRawRequest, rawDebugEnabled } from '../telemetry/raw-debug.js';
-import { capabilitiesFor, appliedRepeatPenalty, appliedNumCtx, thinkingMandatoryModel } from './capabilities.js';
+import { capabilitiesFor, appliedRepeatPenalty, appliedNumCtx, thinkingMandatoryModel, openRouterReasoningEffort, ollamaBehindCompatible, DROPPED_TOP_P_HEADER } from './capabilities.js';
 import { openaiCompatibleGateway } from '../../../schemas/providers.js';
 import { resolveCompatibleMode } from './compat-detect.js';
+import { llmBodyParamsBody, llmToolCallOverrides } from '../../../settings/compat-params.js';
 
 // Built clients, keyed by a signature covering every field captured at
 // construction, so a settings edit is picked up with no explicit invalidation.
@@ -40,7 +43,7 @@ export function pinnedApiKey(cfg: any): string {
   return (env && process.env[env]) || '';
 }
 
-export function llmCfg() {
+export function llmCfg(model?: string) {
   const llm = settings.get().llm
     || { provider: 'ollama', model: '', apiKey: '', ollamaUrl: '', baseUrl: '', reasoning: false };
   // The stored `apiKey` slot is legacy (always '' after settings.load()); the
@@ -48,7 +51,9 @@ export function llmCfg() {
   // the provider cases below fall through to their env var.
   // `auto` resolves to the detected mode here, so every downstream reader
   // (capabilities, the client builder, its cache signature) sees local|hosted.
-  return resolveCompatibleMode({ ...llm, apiKey: settings.llmKeyFor(llm.provider) });
+  // `model` (a per-call model, legs.ts) replaces the leg's own BEFORE that
+  // resolution, because the model id is itself detection evidence.
+  return resolveCompatibleMode({ ...llm, ...(model ? { model } : {}), apiKey: settings.llmKeyFor(llm.provider) });
 }
 
 // Single raw-request capture point, wired into every provider's `fetch` option
@@ -98,7 +103,10 @@ export function noThinkFetch(url: any, init: any, baseFetch: any = fetch) {
 //     OpenRouter-style `reasoning` block; each covers a different server
 //     (llama.cpp dialect, Gemma-4 leaking thought into `content`, GLM reading
 //     top-level `thinking.type`). reasoningMandatoryModel carries the
-//     effort:'minimal' exception.
+//     effort:'minimal' exception. An operator's `reasoning_effort` suppresses
+//     the `thinking` and `reasoning` blocks (#2575). A leg Auto-detect found to
+//     be Ollama's /v1 (ollamaBehindCompatible) gets `reasoning_effort: 'none'`
+//     instead of the whole set, the only off-switch that endpoint reads.
 //   • parallel_tool_calls:false, only when tools are present (strict servers
 //     reject the field otherwise) — the agent is one call per step, and the
 //     peg-gemma4 parser 500s on a second call in one turn (#940).
@@ -110,6 +118,9 @@ export function noThinkFetch(url: any, init: any, baseFetch: any = fetch) {
 export function openAICompatibleFetch(cfg: any, baseFetch: any = fetch, forceNoThink = false) {
   const penalty = appliedRepeatPenalty(cfg);
   const noThink = forceNoThink || cfg?.reasoning !== true;
+  // Auto-detect found Ollama behind this leg (#2575): it gets Ollama's one
+  // thinking switch in place of the llama.cpp/OpenRouter set.
+  const ollamaV1 = ollamaBehindCompatible(cfg);
   return (url: any, init: any) => {
     if (init?.body && typeof init.body === 'string') {
       try {
@@ -117,19 +128,30 @@ export function openAICompatibleFetch(cfg: any, baseFetch: any = fetch, forceNoT
         if (penalty != null && body.repeat_penalty === undefined) {
           body.repeat_penalty = penalty;
         }
-        if (noThink) {
+        if (noThink && ollamaV1) {
+          // Ollama's /v1 reads only reasoning_effort (or reasoning.effort, which
+          // it reads first): an operator's own either one stands.
+          if (body.reasoning_effort == null && body.reasoning === undefined) {
+            body.reasoning_effort = 'none';
+          }
+        } else if (noThink) {
           body.chat_template_kwargs = {
             ...(body.chat_template_kwargs || {}),
             enable_thinking: false,
           };
           if (body.reasoning_format === undefined) body.reasoning_format = 'deepseek';
+          // An operator's reasoning_effort is the server's own word for it, and
+          // a server reading `reasoning` before it (Ollama's /v1) would take our
+          // `reasoning: {enabled:false}` as "the model's default" and cancel it
+          // (#2575), so neither block is added beside one.
+          const operatorEffort = body.reasoning_effort != null;
           // A proxy forwarding this to a thinking-mandatory Claude model would
           // turn it into the 400 it exists to avoid; `reasoning` below carries
           // the minimal-effort ask for those instead.
-          if (body.thinking === undefined && !thinkingMandatoryModel(String(body.model || ''))) {
+          if (!operatorEffort && body.thinking === undefined && !thinkingMandatoryModel(String(body.model || ''))) {
             body.thinking = { type: 'disabled' };
           }
-          if (body.reasoning === undefined) {
+          if (!operatorEffort && body.reasoning === undefined) {
             body.reasoning = reasoningMandatoryModel(String(body.model || ''))
               ? mandatoryReasoningFloor()
               : { enabled: false };
@@ -150,7 +172,7 @@ export function openAICompatibleFetch(cfg: any, baseFetch: any = fetch, forceNoT
 // DeepSeek R1 variants, the thinking-mandatory Claude generations) and must be
 // minimised with `effort:'minimal'` instead. Deliberately broad at openai/* —
 // harmless on non-reasoning openai models.
-export function reasoningMandatoryModel(id: string): boolean {
+function reasoningMandatoryModel(id: string): boolean {
   return /^openai\//i.test(id) || /(^|\/)deepseek-r1/i.test(id) || thinkingMandatoryModel(id);
 }
 
@@ -166,9 +188,22 @@ export function mandatoryReasoningFloor(): { effort: 'minimal' } {
 // "Reasoning is mandatory for this endpoint and cannot be disabled."
 const REASONING_MANDATORY_RE = /\breasoning is mandatory\b[^"]{0,80}\bcannot be disabled\b/i;
 
-// Model ids already logged as needing the retry below, so a station on a model
-// that always needs it gets one line, not one per call.
+// A model that sets top_p itself from its reasoning effort (#2632): OpenRouter
+// relays the provider's 400, e.g. "[Mistral] top_p is controlled by
+// reasoning_effort for this model; omit it or use 1.0." The same model accepts
+// the request without top_p.
+const TOP_P_CONTROLLED_RE = /\btop_p\b[^"]{0,80}\bomit it\b/i;
+
+// Model ids already logged as needing one of the retries below, so a station on
+// a model that always needs it gets one line, not one per call.
 const reasoningMandatoryLogged = new Set<string>();
+const topPControlledLogged = new Set<string>();
+
+function logOnce(seen: Set<string>, model: string, line: string): void {
+  if (seen.has(model)) return;
+  seen.add(model);
+  console.log(line);
+}
 
 // Fetch wrapper for the openrouter provider. reasoningMandatoryModel covers the
 // families known by id, but no id list can cover a router id (`openrouter/free`
@@ -176,26 +211,54 @@ const reasoningMandatoryLogged = new Set<string>();
 // mandatory model it has not met yet, so OpenRouter's rejection is answered
 // here: the same request is sent once more with mandatoryReasoningFloor() in
 // place of `enabled:false`. Only that rejection of a body that asked for
-// reasoning off triggers it; every other request and response passes through
-// untouched, and a successful response is never read. Nothing is remembered,
-// because the next request may land on a model that can switch reasoning off,
-// and the operator's "reasoning off" should still reach it.
+// reasoning off triggers it. Likewise a model that rejects any top_p it does not
+// set itself (#2632) gets the request once more without top_p. Each rewrite is
+// applied at most once, so a model that needs both (reasoning off and top_p are
+// both refused) takes three requests. Every other request and response passes
+// through untouched, and a successful response is never read. Nothing is
+// remembered, because the next request may land on a model that accepts the
+// original body, and the operator's settings should still reach it.
+// The answer to a request sent without the caller's top_p, marked so the call
+// record can leave that top_p out. A response whose headers cannot be copied is
+// returned as it came: the record then overstates, the call still succeeds.
+function markDroppedTopP(res: any): any {
+  try {
+    const headers = new Headers(res.headers);
+    headers.set(DROPPED_TOP_P_HEADER, '1');
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  } catch { return res; }
+}
+
 export function openRouterFetch(baseFetch: any = fetch) {
   return async (url: any, init: any) => {
-    const res = await baseFetch(url, init);
+    let res = await baseFetch(url, init);
     if (res?.ok !== false || typeof init?.body !== 'string') return res;
     let body: any;
     try { body = JSON.parse(init.body); } catch { return res; }
-    if (body?.reasoning?.enabled !== false) return res;
-    let text = '';
-    try { text = await res.clone().text(); } catch { return res; }
-    if (!REASONING_MANDATORY_RE.test(text)) return res;
-    const model = String(body.model || '');
-    if (!reasoningMandatoryLogged.has(model)) {
-      reasoningMandatoryLogged.add(model);
-      console.log(`[llm] openrouter: ${model} cannot switch reasoning off — retrying such requests at minimal effort`);
+    let floored = false;
+    let droppedTopP = false;
+    for (;;) {
+      if (res?.ok !== false) return droppedTopP ? markDroppedTopP(res) : res;
+      const canFloor = !floored && body?.reasoning?.enabled === false;
+      const canDropTopP = !droppedTopP && body?.top_p != null;
+      if (!canFloor && !canDropTopP) return res;
+      let text = '';
+      try { text = await res.clone().text(); } catch { return res; }
+      const model = String(body.model || '');
+      if (canFloor && REASONING_MANDATORY_RE.test(text)) {
+        floored = true;
+        logOnce(reasoningMandatoryLogged, model, `[llm] openrouter: ${model} cannot switch reasoning off — retrying such requests at minimal effort`);
+        body = { ...body, reasoning: mandatoryReasoningFloor() };
+      } else if (canDropTopP && TOP_P_CONTROLLED_RE.test(text)) {
+        droppedTopP = true;
+        logOnce(topPControlledLogged, model, `[llm] openrouter: ${model} sets top_p itself — retrying such requests without top_p`);
+        const { top_p: _dropped, ...rest } = body;
+        body = rest;
+      } else {
+        return res;
+      }
+      res = await baseFetch(url, { ...init, body: JSON.stringify(body) });
     }
-    return baseFetch(url, { ...init, body: JSON.stringify({ ...body, reasoning: mandatoryReasoningFloor() }) });
   };
 }
 
@@ -240,10 +303,19 @@ export const OPENROUTER_APP_HEADERS = {
 // LM Studio, locca). `.chat()` pins /v1/chat/completions — these servers don't
 // implement the Responses API the default `provider(id)` would target. Most
 // accept any non-empty key, so fall back to a placeholder.
-function openAICompatibleModel(cfg: any, id: string, baseURL: string, name: string, forceNoThink = false) {
+//
+// `forceNoThink` is the local no-think body injection (bodyNoThink); `forced`
+// says this is the leg's no-think client at all, which picks the operator's
+// request fields with the tool-call overrides laid over them (#2296).
+function openAICompatibleModel(cfg: any, id: string, baseURL: string, name: string, forceNoThink = false, forced = false) {
   // debugFetch is the inner transport, so the capture is the body as sent.
-  const fetchImpl = cfg.provider === 'openai-compatible' && cfg.compatibleMode === 'hosted'
+  const transport = cfg.provider === 'openai-compatible' && cfg.compatibleMode === 'hosted'
     ? debugFetch : openAICompatibleFetch(cfg, debugFetch, forceNoThink);
+  // The operator's fields go in first, so the local injection that follows
+  // still sees them (it never clobbers a key already set). No fields → the
+  // transport alone, byte-identical to a station without them.
+  const params = operatorBodyParams(cfg, forced);
+  const fetchImpl = Object.keys(params).length ? operatorBodyFetch(params, transport) : transport;
   const headers = customHeaders(cfg);
   const provider = createOpenAI({
     baseURL,
@@ -255,6 +327,67 @@ function openAICompatibleModel(cfg: any, id: string, baseURL: string, name: stri
     ...(headers ? { headers } : {}),
   });
   return provider.chat(id);
+}
+
+// Whether this leg's transport reads the operator's request-body lists
+// (settings llm.bodyParams / llm.toolCallBodyParams, #2296). Only the
+// openai-compatible transport does, as with custom headers: every other
+// provider has a typed SDK that owns its body.
+function readsBodyParams(cfg: any): boolean {
+  return cfg?.provider === 'openai-compatible' || cfg?.provider === 'locca';
+}
+
+// The fields this leg's client adds to every request body: the request list,
+// with the tool-call overrides laid over it on the no-think client. {} when
+// the provider doesn't read them or nothing is set.
+export function operatorBodyParams(cfg: any, forced = false): Record<string, unknown> {
+  if (!readsBodyParams(cfg)) return {};
+  return forced
+    ? llmBodyParamsBody(cfg.bodyParams, cfg.toolCallBodyParams)
+    : llmBodyParamsBody(cfg.bodyParams);
+}
+
+// The tool-call override rows as body fields, a `null` (a removal) included.
+function toolCallOverrides(cfg: any): Record<string, unknown> {
+  return readsBodyParams(cfg) ? llmToolCallOverrides(cfg.toolCallBodyParams) : {};
+}
+
+// Whether the leg has tool-call overrides, i.e. whether its no-think client
+// must be its own instance even where it otherwise shares the normal one
+// (hosted mode, which has no body injection to tell the two apart).
+function hasToolCallOverrides(cfg: any): boolean {
+  return Object.keys(toolCallOverrides(cfg)).length > 0;
+}
+
+// Cache-signature form of both lists: captured at construction like headers,
+// so an edit must build a fresh client. '' when the leg reads neither or both
+// are empty. Fingerprinted, because a value can be a credential.
+function bodyParamsSig(cfg: any): string {
+  if (!readsBodyParams(cfg)) return '';
+  const req = llmBodyParamsBody(cfg.bodyParams);
+  const over = toolCallOverrides(cfg);
+  if (!Object.keys(req).length && !Object.keys(over).length) return '';
+  return credentialSig(JSON.stringify([req, over]));
+}
+
+// Adds the operator's fields to a JSON request body, never overwriting a key
+// the SDK already set: the model, messages, tools, tool choice and output cap
+// are the station's, whatever a list says. Anything else passes through.
+function operatorBodyFetch(params: Record<string, unknown>, baseFetch: any = fetch) {
+  return (url: any, init: any) => {
+    if (init?.body && typeof init.body === 'string') {
+      try {
+        const body = JSON.parse(init.body);
+        if (body && typeof body === 'object' && !Array.isArray(body)) {
+          for (const [key, value] of Object.entries(params)) {
+            if (body[key] === undefined) body[key] = value;
+          }
+          init = { ...init, body: JSON.stringify(body) };
+        }
+      } catch { /* not JSON — leave the request untouched */ }
+    }
+    return baseFetch(url, init);
+  };
 }
 
 // The operator's extra request headers for this leg (settings llm.headers /
@@ -279,7 +412,7 @@ export function customHeaders(cfg: any): Record<string, string> | undefined {
 // they must key the cache or an edit — or a failover to a leg with different
 // headers — keeps hitting the old client until restart. Fingerprinted, because
 // a header value can be a credential.
-export function headersSig(cfg: any): string {
+function headersSig(cfg: any): string {
   const h = customHeaders(cfg);
   if (!h) return '';
   return credentialSig(JSON.stringify(Object.keys(h).sort().map((k) => [k, h[k]])));
@@ -309,10 +442,14 @@ export function languageModel(cfg: any = llmCfg(), opts: { forceNoThink?: boolea
   const constructionNoThink = opts.forceNoThink === true && caps.reasoningConstructionOnly === true;
   const bodyNoThink = opts.forceNoThink === true && caps.samplingViaBody === true
     && !(cfg.provider === 'openai-compatible' && cfg.compatibleMode === 'hosted');
+  // The operator's tool-call overrides make the no-think client its own
+  // instance even on hosted, where it otherwise shares the normal one (#2296).
+  // Empty overrides keep that sharing, byte-identical to before the field.
+  const overrideNoThink = opts.forceNoThink === true && hasToolCallOverrides(cfg);
   // repeat_penalty and num_ctx are captured at construction, so both key the
   // cache or an edit reads as ignored until the controller restarts (#1327).
   const apiKey = pinnedApiKey(cfg);
-  const sig = `${cfg.provider}|${id}|k${credentialSig(apiKey)}|${ollamaBaseUrl(cfg)}|${baseUrlSig}|${cfg.reasoning ? 'r1' : 'r0'}|${(constructionNoThink || bodyNoThink) ? 'nt1' : 'nt0'}|ctx${appliedNumCtx(cfg) ?? ''}|rp${appliedRepeatPenalty(cfg) ?? ''}|hd${headersSig(cfg)}|cm${cfg.compatibleMode || 'local'}`;
+  const sig = `${cfg.provider}|${id}|k${credentialSig(apiKey)}|${ollamaBaseUrl(cfg)}|${baseUrlSig}|${cfg.reasoning ? 'r1' : 'r0'}|${(constructionNoThink || bodyNoThink || overrideNoThink) ? 'nt1' : 'nt0'}|ctx${appliedNumCtx(cfg) ?? ''}|rp${appliedRepeatPenalty(cfg) ?? ''}|hd${headersSig(cfg)}|cm${cfg.compatibleMode || 'local'}|bp${bodyParamsSig(cfg)}|re${openRouterReasoningEffort(cfg) ?? ''}|cs${cfg.compatServer ?? ''}`;
 
   const cached = clientCache.get(sig);
   if (cached) return cached;
@@ -330,12 +467,12 @@ export function languageModel(cfg: any = llmCfg(), opts: { forceNoThink?: boolea
       break;
     }
     case 'openai-compatible': {
-      model = openAICompatibleModel(cfg, id, cfg.baseUrl, 'openai-compatible', bodyNoThink);
+      model = openAICompatibleModel(cfg, id, cfg.baseUrl, 'openai-compatible', bodyNoThink, opts.forceNoThink === true);
       break;
     }
     case 'locca': {
       // Same transport as openai-compatible, with a default base URL.
-      model = openAICompatibleModel(cfg, id, loccaBaseUrl(cfg), 'locca', bodyNoThink);
+      model = openAICompatibleModel(cfg, id, loccaBaseUrl(cfg), 'locca', bodyNoThink, opts.forceNoThink === true);
       break;
     }
     case 'google': {
@@ -363,9 +500,13 @@ export function languageModel(cfg: any = llmCfg(), opts: { forceNoThink?: boolea
       // for the reasoning-mandatory families — see reasoningMandatoryModel. A
       // model outside that list that rejects `enabled:false` is retried at the
       // floor by openRouterFetch.
+      // An operator's level (llm.reasoningEffort, #2296) is construction-time
+      // too, so it keys the cache sig (`re…`); 'default' builds exactly the
+      // instance it always did.
+      const effort = openRouterReasoningEffort(cfg);
       model = suppressReasoning
         ? provider(id, { extraBody: { reasoning: reasoningMandatoryModel(id) ? mandatoryReasoningFloor() : { enabled: false } } })
-        : provider(id);
+        : effort ? provider(id, { extraBody: { reasoning: { effort } } }) : provider(id);
       break;
     }
     case 'gateway': {

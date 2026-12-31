@@ -19,7 +19,7 @@ const logEvent = makeEventLogger('audio-moods');
 // (settings.moods[].clapPrompt), or the bare word. CLAP was trained on audio
 // captions, so "how it sounds" phrasing scores far better. Changing a prompt
 // changes moodVocabHash() and re-scores the library on the next pass.
-export function moodPrompt(mood: string): string {
+function moodPrompt(mood: string): string {
   return moodPromptFor(mood);
 }
 
@@ -63,6 +63,8 @@ const MOOD_PASS: ZeroShotSpec = {
     db.setRelabelledTrackAudioMoodLabelsBulk(rows.map(({ id, labels }) => ({ id, moods: labels }))),
   writeNewLabels: (rows) =>
     db.setNewTrackAudioMoodLabelsBulk(rows.map(({ id, labels }) => ({ id, moods: labels }))),
+  writeRelabelledNewLabels: (rows) =>
+    db.setRelabelledNewTrackAudioMoodLabelsBulk(rows.map(({ id, labels }) => ({ id, moods: labels }))),
   select: (scores, baselines) => selectAudioMoods(scores, baselines),
   say: {
     relabelled: (count, calibrated) =>

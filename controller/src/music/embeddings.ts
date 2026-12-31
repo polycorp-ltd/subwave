@@ -50,7 +50,7 @@ export interface TrackEnrichment {
 // The Sound: line's words live in sound-line.ts, which library-db reads too.
 export {
   soundDescriptors, soundWords, trackAcoustics,
-  type SoundWords, type TrackAcoustics,
+  type TrackAcoustics,
 } from './sound-line.js';
 
 // Bump when formatTrackText's output shape moves vectors. Recorded in
@@ -62,7 +62,7 @@ export const EMBED_TEXT_VERSION = 3;
 
 // The Era line's decade word ('1990s'). Input is the resolved era year, never
 // raw `year`. Sub-millennium years are junk tags, not ancient recordings.
-export function decadeWord(eraYear?: number | null): string | null {
+function decadeWord(eraYear?: number | null): string | null {
   const y = Number(eraYear);
   if (!Number.isFinite(y) || y < 1000) return null;
   return `${Math.floor(y / 10) * 10}s`;
@@ -88,17 +88,23 @@ export interface EmbeddingPerfAdvisory {
   local: boolean;
   // Large + slow on CPU relative to the light default (nomic-embed-text).
   heavy: boolean;
+  // Effective Ollama server URL when provider === 'ollama', else ''.
+  ollamaUrl?: string;
 }
 
-// Drives the doctor's "embedding model" advisory; `local` gates the warning.
-// Pure + name-based: never probes, never throws.
+// The name-based half of the doctor's "embedding model" advisory: `local` and
+// `heavy` decide whether to warn at all. This function stays pure (never
+// probes, never throws); the doctor check itself then asks Ollama's /api/ps,
+// at `ollamaUrl`, whether the model sits in GPU VRAM (doctor/checks-services.ts
+// `ollamaModelPlacement`, #2406).
 export function embeddingPerfAdvisory(): EmbeddingPerfAdvisory {
-  const { provider, model } = embeddingProviderInfo();
+  const { provider, model, ollamaUrl } = embeddingProviderInfo();
   return {
     model,
     provider,
     local: isLocalEmbeddingProvider(provider),
     heavy: isHeavyEmbeddingModel(model),
+    ...(ollamaUrl ? { ollamaUrl } : {}),
   };
 }
 
@@ -123,6 +129,9 @@ export function formatTrackText(
     `${song.artist || 'Unknown Artist'} — ${song.title || 'Unknown Title'} ` +
     `· ${song.album || 'Unknown Album'} (${song.year ?? '?'}) [${genre || '?'}]`;
   const lines = [head];
+  // Only Last.fm's crowd tags: the album's Discogs styles stay out of the
+  // vectors (they reach the mood tagger, show `tag` rules and the dossier), so
+  // turning that source on rebuilds no vector.
   if (enrich?.lastfmTags && enrich.lastfmTags.length) {
     lines.push(`Last.fm: ${enrich.lastfmTags.join(', ')}`);
   }

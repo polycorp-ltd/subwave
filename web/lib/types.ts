@@ -14,11 +14,19 @@ export interface IdleWindow {
 /** `subsonic_id` drives MediaSession artwork via the `/api/cover/:id` proxy;
  *  jingles and scanning have no id. */
 export interface NowPlayingTrack {
+  /** When the file on air reached the final mix (epoch ms): the track's start,
+   *  or, past a stem clip, where its own file took over from the clip. */
+  outputStartedAt?: number;
+  /** When the track itself did, its stem clip included. */
+  outputTrackStartedAt?: number;
   title?: string;
   artist?: string;
   album?: string;
   year?: number;
+  /** The span of its own file it airs, in seconds. */
   duration?: number;
+  /** How long it is on air, where stem clips add to `duration`; else absent. */
+  onAirSec?: number;
   subsonic_id?: string;
   // Merged in from the library DB. A not-yet-tagged track omits all of these.
   genre?: string | null;
@@ -73,7 +81,12 @@ export interface SchedulePersona {
 export interface ScheduleShow {
   id: string;
   name: string;
+  /** The DJ's brief. Listener surfaces read it only through `showBlurb`, as
+   *  the fallback for an unset `description`. */
   topic: string;
+  /** Listener-facing blurb (#2358). '' when unset; absent from an older
+   *  controller. Render with `showBlurb`, never directly. */
+  description?: string;
   /** Lead mood — moods[0], derived server-side for back-compat. */
   mood: string;
   /** Full multi-value mood list (#929). */
@@ -155,6 +168,11 @@ export interface NowPlayingResponse {
 }
 
 export interface QueueEntry {
+  /** The row's own id (S2), which a queue edit addresses: a track id is not
+   *  unique in the queue. Absent on an older controller. */
+  qid?: string;
+  /** Who chose it: 'ai', 'request', 'operator'. */
+  source?: string;
   title?: string;
   artist?: string;
   album?: string;
@@ -165,6 +183,10 @@ export interface QueueEntry {
   t?: string;
   /** When the track started airing; set once it reaches the air. */
   startedAt?: string;
+  /** The on-air row only: when it was first heard, after a between-tracks
+   *  jingle (#2519). Can sit in the future while the jingle plays. Absent when
+   *  nothing delayed it, and on an older controller. */
+  heardAt?: string;
   endedAt?: string;
   /** When it joined the queue — earlier than it aired, often by minutes. */
   queuedAt?: string;
@@ -174,6 +196,10 @@ export interface QueueEntry {
    *  crossfade. Stamped once the seam's clip is queued, so it's definitive,
    *  not a prediction (#1257). */
   stemSeam?: boolean;
+  /** A rendered Stem Beats clip follows this track. */
+  stemBeats?: boolean;
+  /** This track arrives via a rendered Stem Beats clip. */
+  stemBeatsIn?: boolean;
   /** The operator block this row was queued as part of (#1622 FR 4) — a whole
    *  album, or a run of tracks for an artist show. Identity only: nothing on
    *  the air path branches on it. `index`/`size` are stamped from the plan, so
@@ -185,6 +211,9 @@ export interface QueueEntry {
   /** Upcoming rows: the forecast start, live-edge like `startedAt`. Absent
    *  when the on-air clock or any length ahead is unknown. */
   airsAt?: string;
+  /** Upcoming rows: no queue edit can move or remove this row (a pause-and-
+   *  talk break is in the mixer ahead of it). Absent otherwise. */
+  locked?: boolean;
   [key: string]: unknown;
 }
 
@@ -214,7 +243,20 @@ export interface RequestResult {
 /** `/state` response. The booth log (`djLog`) is operator diagnostics and is
  *  not part of this public read; older controllers still send it. */
 export interface StationState {
+  /** Queue's live-edge current item. A buffered listener may still hear the prior track. */
+  current?: QueueEntry | null;
   upcoming: QueueEntry[];
+  /** Human-readable description of the imminent seam from the public queue projection. */
+  nextTransition?: string | null;
+  /** What `upcoming[].airsAt` means: 'fade-start' is the instant the item's
+   *  fade in begins, with each seam's overlap already taken off. Absent on an
+   *  older controller, whose airsAt is the previous item's end. */
+  airsAtIs?: 'fade-start';
+  /** What the on-air clock counts from: 'heard' means a track after a
+   *  between-tracks jingle counts from `current.heardAt`, when it was first
+   *  heard (#2519). Absent on an older controller, which counts from the
+   *  stamp taken as the outgoing track's tail was fed. */
+  airsAtFrom?: 'heard';
   history: QueueEntry[];
   timezone?: string;
   locale?: StationLocale;
@@ -223,6 +265,11 @@ export interface StationState {
   ui?: { boothBuddy?: boolean; skin?: string; tuneInOverlay?: boolean };
   /** Whether the operator has the Lyrics panel on. Absent on an older controller. */
   lyrics?: { enabled?: boolean };
+  /** Whether listener requests are open now (the station switch, or a show on
+   *  air that closes them). `reason` says which, `message` is the line to show
+   *  instead of the form. Absent on an older controller = open
+   *  (lib/requestsOpen.ts). */
+  requests?: { open?: boolean; reason?: 'station' | 'show'; message?: string };
   /** Private-station flags (#478) — booleans only, never credentials.
    *  `privatePlayer` swaps the player pages for a "private station" screen;
    *  `listenerAuth` means the mounts demand the shared listener password
